@@ -106,7 +106,7 @@
   .scroll-cue:focus-visible { outline: 2px solid var(--mint); outline-offset: 4px; }
   .scroll-cue svg { width: 18px; height: 18px; }
   @keyframes scroll-cue-drift { 0%,100% { transform: translate3d(-50%,0,0); } 50% { transform: translate3d(-50%,5px,0); } }
-  .film-set { position: absolute; left: 50%; top: 50%; z-index: 5; width: 1440px; height: 720px; transform: translate(-50%,-48%) scale(1); transform-origin: center; perspective: 1600px; }
+  .film-set { position: absolute; left: 50%; top: 50%; z-index: 5; width: 1440px; height: 720px; transform: translate(-50%,-48%) scale(1); transform-origin: center; perspective: 1600px; pointer-events: none; }
   .film-heading { position: absolute; z-index: 6; top: max(96px,11vh); left: 50%; width: min(760px,calc(100% - 48px)); margin: 0; transform: translate3d(-50%,12px,0); text-align: center; color: var(--cream); font-size: clamp(32px,4.2vw,58px); line-height: 1.05; letter-spacing: -.04em; font-weight: 630; opacity: 0; will-change: transform,opacity; }
   .device { position: absolute; will-change: transform,opacity; }
   .mac { left: 390px; top: 138px; width: 660px; z-index: 3; transform-origin: 50% 50%; }
