@@ -99,7 +99,7 @@ func render(scale: Int) throws {
     navy.withAlphaComponent(0.10).setStroke(); rule.lineWidth = 0.5; rule.stroke()
     let footer = slate.withAlphaComponent(0.85)
     text(plain("Made by Matthew Ball", size: 11, color: footer), x: 40, y: 420)
-    let platform = plain("macOS 14+  ·  Apple silicon", size: 11, color: footer)
+    let platform = plain("macOS 12.3+  ·  Apple silicon", size: 11, color: footer)
     text(platform, x: 680 - platform.size().width, y: 420)
 
     NSGraphicsContext.restoreGraphicsState()

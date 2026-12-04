@@ -2,7 +2,7 @@
 
 All notable changes to LinkLite are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.19] - 2026-12-03
 
 ### Changed
 
@@ -196,7 +196,7 @@ First tester build, released as **DisplayLink Lite**.
 - A still screen stays clean, with no stale boxes or flickering patches: changed areas get a follow-up pass once the screen settles, and frames cycle through all three of the dock's buffers.
 - Heavy motion (for example App Exposé on two 4K monitors) does not reset the dock: video across both monitors is held to 100 MB/s.
 
-[Unreleased]: https://github.com/matthewrball/linklite/compare/v0.3.18...HEAD
+[0.3.19]: https://github.com/matthewrball/linklite/compare/v0.3.18...v0.3.19
 [0.3.18]: https://github.com/matthewrball/linklite/compare/v0.3.17...v0.3.18
 [0.3.17]: https://github.com/matthewrball/linklite/compare/v0.3.15...v0.3.17
 [0.3.15]: https://github.com/matthewrball/linklite/compare/v0.3.14...v0.3.15
