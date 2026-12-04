@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import Foundation
+import LinkLiteCore
 
 // The platform's record of live displays and the default-mode operations running on them. Generic over the display
 // type and free of AppKit and CoreGraphics: DisplayHost holds the real VirtualDisplay values, and the tests hold fakes.
@@ -81,11 +82,11 @@ public final class DisplayLedger<Display: AnyObject> {
 /// lookup must run. Cancellation ends the wait at once; the value is not looked for after that.
 public enum PollWait {
     @MainActor
-    public static func firstValue<T>(retries: Int, interval: Duration, _ probe: @MainActor () -> T?) async -> T? {
+    public static func firstValue<T>(retries: Int, interval: Delay, _ probe: @MainActor () -> T?) async -> T? {
         if let value = probe() { return value }
         for _ in 0..<retries {
             do {
-                try await Task.sleep(for: interval)
+                try await interval.sleep()
             } catch {
                 return nil
             }

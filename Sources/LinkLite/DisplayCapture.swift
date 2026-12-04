@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import LinkLiteCore
 import LinkLiteRotation
 import os
 @preconcurrency import ScreenCaptureKit
@@ -127,7 +128,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 if attempt > 1 { log.info("Display \(displayID) shareable after \(attempt) attempts") }
                 return display
             }
-            try await Task.sleep(for: .milliseconds(250))
+            try await Delay.milliseconds(250).sleep()
         }
         throw CaptureError.displayNotShareable(displayID)
     }
@@ -146,7 +147,6 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         config.width = policy.captureSize.width
         config.height = policy.captureSize.height
         config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.capturesAudio = false
         // A dock with a hardware cursor draws the pointer itself (CursorTracker); leaving it out of the frames
         // means pointer movement sends no video at all. A rotated head has no such cursor, so the pointer
         // stays in its frames.

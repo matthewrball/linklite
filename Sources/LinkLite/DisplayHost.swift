@@ -62,7 +62,7 @@ final class DisplayHost {
     private var identityReleased: NSObjectProtocol?
     private var perfTimer: Timer?
     private var gammaTimer: Timer?
-    private var perfIntervalStart = ContinuousClock.now
+    private var perfIntervalStart = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
     /// The cursor targets last given to CursorTracker, so screen changes can refresh them.
     private var lastCursorTargets: [CursorTracker.Target] = []
     /// The gamma table last sent to the engine per head (R, G, B, 256 bytes each); nil sends again.
@@ -190,7 +190,7 @@ final class DisplayHost {
     private func startPerformanceLogging() {
         // Discard anything counted before the first interval starts.
         _ = engine.stats()
-        perfIntervalStart = .now
+        perfIntervalStart = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
         perfTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.logPerformance() }
         }
@@ -199,8 +199,8 @@ final class DisplayHost {
     /// One line per attached head: rates over the interval since the last line, and the average
     /// milliseconds each presentation spent per stage (submit: per captured frame).
     private func logPerformance() {
-        let now = ContinuousClock.now
-        let seconds = (now - perfIntervalStart) / .seconds(1)
+        let now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        let seconds = Double(now - perfIntervalStart) / 1_000_000_000
         perfIntervalStart = now
         guard seconds > 0, let stats = engine.stats() else { return }
         let passesPerSecond = Double(stats.engine.loop_passes) / seconds

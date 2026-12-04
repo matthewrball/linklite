@@ -2,6 +2,12 @@
 
 All notable changes to LinkLite are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- LinkLite now runs on macOS 12.3 Monterey and later, down from macOS 14. ScreenCaptureKit, which LinkLite captures with, needs 12.3. On macOS 12 the Open at Login switch is not shown, because the login-item service it uses needs macOS 13; add LinkLite under System Preferences › Users & Groups › Login Items instead. Not yet run on macOS 12 with a dock.
+
 ## [0.3.18] - 2026-11-15
 
 ### Fixed (beta, not run on a dock)

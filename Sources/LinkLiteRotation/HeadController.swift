@@ -66,35 +66,35 @@ public enum HeadTimer: Hashable, Sendable {
 /// The timing rules. Fixed values, so tests and the app agree.
 public enum HeadTiming {
     /// A capture that has not delivered a usable frame this long after it started is failed and retried.
-    public static let firstUsableFrameDeadline: Duration = .seconds(10)
+    public static let firstUsableFrameDeadline: Delay = .seconds(10)
     /// A detached head's virtual display is kept this long so a quick reconnect can reuse it.
-    public static let reconnectGrace: Duration = .seconds(20)
+    public static let reconnectGrace: Delay = .seconds(20)
     /// Mode setup attempts per display before the mode is reported as unavailable.
     public static let maxModeAttempts = 6
     /// A capture start or stop that has not returned this long after it began is given up: a start fails and is
     /// retried, a stop is kept as unconfirmed and retried. Without it, one platform call that never returns would
     /// hold its head, and the head's display, for good. Longer than the start's own wait for a new display to
     /// become capturable (20 probes, 250 ms apart).
-    public static let captureOperationTimeout: Duration = .seconds(15)
+    public static let captureOperationTimeout: Delay = .seconds(15)
 
     /// Capture restart delays after failures: 1, 2, 4, 8, 16, then 30 s. Reset only by a usable frame.
-    public static func captureRetryDelay(afterFailures failures: Int) -> Duration {
+    public static func captureRetryDelay(afterFailures failures: Int) -> Delay {
         .seconds(min(30, 1 << min(max(failures, 0), 5)))
     }
 
     /// Mode setup retry delays after the nth failure (n >= 1): 1, 2, 4, 8, 16 s.
-    public static func modeRetryDelay(afterFailures failures: Int) -> Duration {
+    public static func modeRetryDelay(afterFailures failures: Int) -> Delay {
         .seconds(min(30, 1 << min(max(failures - 1, 0), 5)))
     }
 
     /// Retries for a display whose identity is still held, after the nth wait (n >= 1): 1, 2, 4, 8, 16, then 30 s.
-    public static func identityRetryDelay(afterFailures failures: Int) -> Duration {
+    public static func identityRetryDelay(afterFailures failures: Int) -> Delay {
         .seconds(min(30, 1 << min(max(failures - 1, 0), 5)))
     }
 
     /// Retries for a display creation the platform refused, after the nth refusal (n >= 1): 1, 2, 4, 8, 16, then 30 s.
     /// The retries never stop while the head is attached, and never come faster than once per delay.
-    public static func creationRetryDelay(afterFailures failures: Int) -> Duration {
+    public static func creationRetryDelay(afterFailures failures: Int) -> Delay {
         .seconds(min(30, 1 << min(max(failures - 1, 0), 5)))
     }
 }
@@ -223,7 +223,7 @@ public enum HeadCommand: Equatable, Sendable {
     case stopCapture(CaptureAttempt)
     /// Sets the display's default mode. Answered later by .modeSetupFinished.
     case configureMode(head: UInt8, display: UInt64, monitor: HeadMonitor, orientation: DisplayOrientation)
-    case scheduleTimer(HeadTimer, after: Duration)
+    case scheduleTimer(HeadTimer, after: Delay)
     case cancelTimer(HeadTimer)
     case publishCursorTargets([CursorTargetSpec])
     /// The complete stored rotation list. Empty means the key should be removed.
@@ -908,7 +908,7 @@ public struct HeadController: Sendable {
 
     // MARK: - Helpers
 
-    private mutating func schedule(_ timer: HeadTimer, _ delay: Duration) {
+    private mutating func schedule(_ timer: HeadTimer, _ delay: Delay) {
         armed.insert(timer)
         commands.append(.scheduleTimer(timer, after: delay))
     }
@@ -962,7 +962,7 @@ public struct HeadController: Sendable {
         case .permissionDenied:
             "Screen Recording permission is required"
         case .noUsableFrame:
-            "Head \(head) produced no usable frame within \(HeadTiming.firstUsableFrameDeadline.components.seconds) s"
+            "Head \(head) produced no usable frame within \(HeadTiming.firstUsableFrameDeadline.wholeSeconds) s"
         case .unusableFrames(let reason):
             "Head \(head) produced unusable frames (\(reason))"
         case .failed(let message):

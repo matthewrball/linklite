@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0-2FA77A" alt="GPL-2.0-or-later"></a>
-  <img src="https://img.shields.io/badge/macOS-14%2B-2FA77A" alt="macOS 14 Sonoma or later">
+  <img src="https://img.shields.io/badge/macOS-12.3%2B-2FA77A" alt="macOS 12.3 Monterey or later">
   <img src="https://img.shields.io/badge/Apple%20silicon-native-2FA77A" alt="Apple silicon">
   <a href="https://github.com/matthewrball/linklite/releases"><img src="https://img.shields.io/github/v/release/matthewrball/linklite?include_prereleases&color=2FA77A&label=release" alt="Latest release"></a>
   <a href="https://github.com/matthewrball/linklite/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/matthewrball/linklite/ci.yml?branch=main&label=CI" alt="CI"></a>
@@ -45,9 +45,9 @@
 1. Download `LinkLite-<version>.dmg` from [Releases](https://github.com/matthewrball/linklite/releases), open it, and drag **LinkLite** into Applications.
 2. Quit DisplayLink Manager (menu-bar icon › Quit). Only one app can drive the dock at a time.
 3. Open LinkLite and allow **Screen & System Audio Recording** when asked ([why?](#why-does-linklite-need-screen-recording)), then quit and reopen it from its menu-bar icon.
-4. Your monitors light up within a few seconds. Turn on **Open at Login** from the menu-bar icon.
+4. Your monitors light up within a few seconds. Turn on **Open at Login** from the menu-bar icon (macOS 13 or later; on macOS 12, add LinkLite under System Preferences › Users & Groups › Login Items).
 
-Requires macOS 14 Sonoma or later on Apple silicon, and a USB 3 (5 Gbps) link to the dock. From then on LinkLite keeps itself up to date.
+Requires macOS 12.3 Monterey or later on Apple silicon, and a USB 3 (5 Gbps) link to the dock. From then on LinkLite keeps itself up to date.
 
 ## Why LinkLite
 
@@ -94,10 +94,10 @@ The tradeoff: DisplayLink Manager compresses video on the GPU; LinkLite compress
 | Humanscale M/Connect 2 (DL-6xxx "Ridge") | Historically tested with two 4K60 monitors; v0.3.7+ hardware requalification pending |
 | Dell D6000 and other DL-6xxx docks | Same protocol family; not individually certified |
 | DL-3xxx ("Ella") and DL-7400 ("Navarro") docks | Recognised by the protocol core; untested on macOS |
-| Macs | Apple silicon, macOS 14 or later; Intel not supported |
+| Macs | Apple silicon, macOS 12.3 or later; Intel not supported |
 | Protected (HDCP) video playback | Not supported |
 
-macOS 14 is the minimum deployment target, not evidence of hardware or GUI testing on every supported macOS release. The recorded real-dock benchmark used macOS 26.6. See the [qualification matrix](docs/DEVELOPMENT.md#pre-10-qualification-matrix) for pending hardware and fresh-profile permission checks.
+macOS 12.3 is the minimum deployment target, not evidence of hardware or GUI testing on every supported macOS release. The recorded real-dock benchmark used macOS 26.6. See the [qualification matrix](docs/DEVELOPMENT.md#pre-10-qualification-matrix) for pending hardware and fresh-profile permission checks.
 
 Tried LinkLite with another dock? Please [file a dock report](https://github.com/matthewrball/linklite/issues/new?template=dock_report.yml), whether it worked or not.
 

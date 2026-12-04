@@ -41,7 +41,8 @@ final class PanelModel: ObservableObject {
     @Published var canCheckForUpdates = false
     @Published var isSettingsExpanded = false
 
-    var toggleOpenAtLogin: () -> Void = {}
+    /// Nil on macOS 12, where SMAppService does not exist; the setting is then not shown.
+    var toggleOpenAtLogin: (() -> Void)?
     /// Head number and the rotation chosen for it.
     var setOrientation: (UInt8, DisplayOrientation) -> Void = { _, _ in }
     var toggleAutomaticUpdates: () -> Void = {}
@@ -84,7 +85,7 @@ struct PanelView: View {
                 }
                 .transition(DisclosureMotion.reveal)
             }
-            if model.isSettingsExpanded {
+            if model.isSettingsExpanded, model.toggleOpenAtLogin != nil || model.updatesAvailable {
                 settings.transition(DisclosureMotion.reveal)
             }
             Divider().padding(.horizontal, 4).opacity(0.5)
@@ -123,7 +124,7 @@ struct PanelView: View {
         .fixedSize()
         // The window grows to the final size at once and shrinks on the disclosure curve. Keep the
         // content top-aligned so the glass animates downward from a fixed top edge.
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { onSizeChange($0) }
+        .onSizeChange(onSizeChange)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
@@ -150,16 +151,20 @@ struct PanelView: View {
 
     private var settings: some View {
         VStack(spacing: 0) {
-            SettingRow(
-                symbol: "power",
-                title: "Open at login",
-                subtitle: model.loginNeedsApproval ? "Approve LinkLite in Login Items" : nil,
-                isOn: model.openAtLogin,
-                action: model.toggleOpenAtLogin
-            )
+            if let toggleOpenAtLogin = model.toggleOpenAtLogin {
+                SettingRow(
+                    symbol: "power",
+                    title: "Open at login",
+                    subtitle: model.loginNeedsApproval ? "Approve LinkLite in Login Items" : nil,
+                    isOn: model.openAtLogin,
+                    action: toggleOpenAtLogin
+                )
+            }
             if model.updatesAvailable {
                 VStack(spacing: 0) {
-                    Divider().padding(.leading, 40).opacity(0.5)
+                    if model.toggleOpenAtLogin != nil {
+                        Divider().padding(.leading, 40).opacity(0.5)
+                    }
                     SettingRow(
                         symbol: "arrow.down.circle",
                         title: "Automatic updates",
@@ -234,7 +239,7 @@ private struct StatusCard: View {
         .padding(12)
         .card()
         .onAppear { animate() }
-        .onChange(of: pulsing) { animate() }
+        .onChange(of: pulsing) { _ in animate() }
     }
 
     private func animate() {
@@ -303,8 +308,7 @@ private struct StatusOrb: View {
                 .frame(width: 30, height: 30)
                 .scaleEffect(0.88 + 0.12 * breath)
                 .opacity(0.65 + 0.35 * breath)
-            Circle()
-                .fill(color.gradient)
+            core
                 .frame(width: 11, height: 11)
                 .scaleEffect(0.94 + 0.06 * breath)
                 .shadow(color: color.opacity(0.45 + 0.25 * breath), radius: 5)
@@ -313,6 +317,15 @@ private struct StatusOrb: View {
         // repeat-forever breath starts and stops cleanly. The colour changes whenever pulsing does.
         .animation(nil, value: color)
         .frame(width: 32, height: 32)
+    }
+
+    /// The system's gradient of the colour from macOS 13; a flat fill before that.
+    @ViewBuilder private var core: some View {
+        if #available(macOS 13.0, *) {
+            Circle().fill(color.gradient)
+        } else {
+            Circle().fill(color)
+        }
     }
 }
 
@@ -443,7 +456,7 @@ private struct RotationMenu: View {
             Label("\(orientation.rawValue)°", systemImage: "rotate.right")
                 .font(.system(size: 11.5).monospacedDigit())
         }
-        .menuStyle(.button)
+        .buttonMenuStyle()
         .controlSize(.small)
         .fixedSize()
         .help("Rotation (beta) for \(monitorName)")
@@ -507,10 +520,17 @@ private struct UpdateRibbonButton: View {
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
-        let shape = UnevenRoundedRectangle(
-            topLeadingRadius: 3, bottomLeadingRadius: 8,
-            bottomTrailingRadius: 8, topTrailingRadius: 3
-        )
+        if #available(macOS 14.0, *) {
+            button(in: UnevenRoundedRectangle(
+                topLeadingRadius: 3, bottomLeadingRadius: 8,
+                bottomTrailingRadius: 8, topTrailingRadius: 3
+            ))
+        } else {
+            button(in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+    }
+
+    private func button<S: InsettableShape>(in shape: S) -> some View {
         Button(action: action) {
             Text("Check for Updates…")
                 .font(.system(size: 13))
@@ -564,6 +584,29 @@ private struct FooterIconButton: View {
 // MARK: - Surfaces
 
 private extension View {
+    /// Calls `action` with this view's size, now and whenever it changes. `onGeometryChange` needs macOS 13.
+    @ViewBuilder
+    func onSizeChange(_ action: @escaping (CGSize) -> Void) -> some View {
+        if #available(macOS 13.0, *) {
+            onGeometryChange(for: CGSize.self) { $0.size } action: { action($0) }
+        } else {
+            background(GeometryReader { proxy in
+                Color.clear.preference(key: SizePreference.self, value: proxy.size)
+            })
+            .onPreferenceChange(SizePreference.self) { action($0) }
+        }
+    }
+
+    /// A bordered button that opens the menu. `.button` needs macOS 13.
+    @ViewBuilder
+    func buttonMenuStyle() -> some View {
+        if #available(macOS 13.0, *) {
+            menuStyle(.button)
+        } else {
+            menuStyle(.borderedButton)
+        }
+    }
+
     /// An inset card on the glass.
     func card() -> some View {
         background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -606,4 +649,12 @@ private struct VisualEffectBackground: NSViewRepresentable {
     }
 
     func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+}
+
+private struct SizePreference: PreferenceKey {
+    static let defaultValue = CGSize.zero
+
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        value = nextValue()
+    }
 }

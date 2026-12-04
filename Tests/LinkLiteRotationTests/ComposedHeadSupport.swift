@@ -157,7 +157,7 @@ final class FakeBackend: @unchecked Sendable {
     /// Stalled stops, by stream ID.
     let stops = ManualGate<Int>()
     /// Timers and retry delays, by duration.
-    let sleeps = ManualGate<Duration>()
+    let sleeps = ManualGate<Delay>()
 
     private let lock = NSLock()
     private var holdStarts = false
@@ -391,7 +391,7 @@ final class ComposedHeads {
     /// Releases one pending platform sleep of `duration` once it is waiting. Timers are scheduled on their own tasks,
     /// so releasing at once could race the sleep being started. Returns whether one was released.
     @discardableResult
-    func releaseSleep(_ duration: Duration) async -> Bool {
+    func releaseSleep(_ duration: Delay) async -> Bool {
         await eventually("a \(duration) sleep is pending") { backend.sleeps.pending.contains(duration) }
         return backend.sleeps.release { $0 == duration }
     }

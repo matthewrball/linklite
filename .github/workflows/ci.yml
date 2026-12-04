@@ -26,7 +26,7 @@ env:
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
   # Match the app's deployment target (scripts/build-app.sh), so libusb's C code built by the
   # engine does not default to the SDK version.
-  MACOSX_DEPLOYMENT_TARGET: "14.0"
+  MACOSX_DEPLOYMENT_TARGET: "12.3"
 
 jobs:
   build-and-test:

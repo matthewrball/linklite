@@ -36,7 +36,7 @@ public struct StreamStartTimedOut: LocalizedError, CustomStringConvertible, Send
 
 /// The wait before each retry of a stop that failed. The first retry comes after 1 s, doubling to a 30 s cap.
 public enum StreamRetry {
-    public static func interval(afterFailures failures: Int) -> Duration {
+    public static func interval(afterFailures failures: Int) -> Delay {
         .seconds(min(30, 1 << min(max(failures, 1) - 1, 5)))
     }
 }
@@ -141,7 +141,7 @@ public final class StreamLifecycle<Key: Hashable & Sendable, Stream: Sendable>: 
     /// or a stop that is still running should be given up (see "Bounded" above); nil waits for ever.
     public init(stopStream: @escaping @Sendable (Stream) async throws -> Void,
                 retryDelay: @escaping @Sendable (Int) async -> Void = { failures in
-                    try? await Task.sleep(for: StreamRetry.interval(afterFailures: failures))
+                    try? await StreamRetry.interval(afterFailures: failures).sleep()
                 },
                 unconfirmedChanged: @escaping @Sendable (Key) -> Void = { _ in },
                 operationDeadline: (@Sendable () async -> Void)? = nil) {

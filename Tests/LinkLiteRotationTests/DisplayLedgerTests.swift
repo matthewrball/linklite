@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import Foundation
+import LinkLiteCore
 import Testing
 @testable import LinkLiteRotation
 
@@ -94,7 +95,7 @@ private func modeOperation(log: EventLog, gate: SystemCallGate? = nil)
         if let gate {
             await gate.call()
         } else {
-            do { try await Task.sleep(for: .seconds(3600)) } catch {}     // ends at once when cancelled
+            do { try await Delay.seconds(3600).sleep() } catch {}     // ends at once when cancelled
         }
         guard !Task.isCancelled else { return .failed("cancelled") }
         log.record("setMode \(display.name)")
