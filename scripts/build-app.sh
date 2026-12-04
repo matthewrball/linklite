@@ -20,7 +20,7 @@ if command -v rustup >/dev/null && rustup run stable cargo --version >/dev/null 
     # Cargo otherwise finds rustc on PATH, which may still be Homebrew's macOS-only build.
     export RUSTC="${RUSTC:-$(rustup which --toolchain stable rustc)}"
 fi
-MACOSX_DEPLOYMENT_TARGET=14.0 "${cargo[@]}" build --locked --release --manifest-path engine/Cargo.toml
+MACOSX_DEPLOYMENT_TARGET=12.3 "${cargo[@]}" build --locked --release --manifest-path engine/Cargo.toml
 swift build --force-resolved-versions -c release --product LinkLite
 bin_dir="$(swift build --force-resolved-versions -c release --show-bin-path)"
 

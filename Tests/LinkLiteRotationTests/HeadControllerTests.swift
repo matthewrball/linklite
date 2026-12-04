@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import Foundation
+import LinkLiteCore
 import Testing
 @testable import LinkLiteRotation
 
@@ -12,15 +13,15 @@ import Testing
 private final class FakeClock {
     private struct Entry {
         var timer: HeadTimer
-        var due: Duration
+        var due: Delay
         var order: Int
     }
 
-    private(set) var now: Duration = .zero
+    private(set) var now: Delay = .zero
     private var entries: [Entry] = []
     private var counter = 0
 
-    func schedule(_ timer: HeadTimer, after delay: Duration) {
+    func schedule(_ timer: HeadTimer, after delay: Delay) {
         entries.removeAll { $0.timer == timer }
         counter += 1
         entries.append(Entry(timer: timer, due: now + delay, order: counter))
@@ -33,7 +34,7 @@ private final class FakeClock {
     var scheduled: [HeadTimer] { entries.map(\.timer) }
 
     /// Removes and returns the next timer due by `target`, and moves the clock to its due time.
-    func next(by target: Duration) -> HeadTimer? {
+    func next(by target: Delay) -> HeadTimer? {
         guard let index = entries.indices.min(by: { (entries[$0].due, entries[$0].order) < (entries[$1].due, entries[$1].order) }),
               entries[index].due <= target else { return nil }
         let entry = entries.remove(at: index)
@@ -41,7 +42,7 @@ private final class FakeClock {
         return entry.timer
     }
 
-    func move(to target: Duration) {
+    func move(to target: Delay) {
         now = target
     }
 }
@@ -54,14 +55,14 @@ private final class FakeEffects: HeadEffects {
     /// Heads whose creation is refused, whatever `failCreation` says.
     var failingHeads: Set<UInt8> = []
     var created: [(head: UInt8, display: UInt64, orientation: DisplayOrientation)] = []
-    var creationRetryDelays: [Duration] = []
+    var creationRetryDelays: [Delay] = []
     var pendingStarts: [CaptureAttempt] = []
     var pendingReleases: [UInt64] = []
     var pendingModes: [(head: UInt8, display: UInt64)] = []
     var stops: [CaptureAttempt] = []
     var configureCount = 0
-    var retryDelays: [Duration] = []
-    var modeRetryDelays: [Duration] = []
+    var retryDelays: [Delay] = []
+    var modeRetryDelays: [Delay] = []
     var published: [[CursorTargetSpec]] = []
     var savedPreferences: [[String: Int]] = []
     var savedModes: [[String]] = []
@@ -126,7 +127,7 @@ private final class Rig {
     func status(_ head: UInt8) -> HeadStatus? { controller.status(forHead: head) }
 
     /// Moves time forward and delivers each timer that comes due, in order.
-    func advance(by delta: Duration) {
+    func advance(by delta: Delay) {
         let target = clock.now + delta
         while let timer = clock.next(by: target) {
             send(.timerFired(timer))
@@ -443,7 +444,7 @@ func aLegacyIdentityRecordReachesEachTwinWhicheverHeadComesUpFirst(bFirst: Bool)
 @Test func retryDelaysGrowWhileNoStreamDeliversAUsableFrame() throws {
     let rig = Rig()
     attachAndAnswerMode(rig, 0)
-    var delays: [Duration] = []
+    var delays: [Delay] = []
     for _ in 0..<7 {
         let attempt = try #require(rig.effects.pendingStarts.first)
         rig.effects.pendingStarts.removeFirst()
@@ -519,13 +520,13 @@ func aLegacyIdentityRecordReachesEachTwinWhicheverHeadComesUpFirst(bFirst: Bool)
 @Test func aPermanentModeFailureStopsRetryingAndIsReportedAsAStatusWhileCaptureContinues() throws {
     let rig = Rig()
     rig.send(.monitorAttached(monitor(0)))
-    let backoff: [Int64] = [1, 2, 4, 8, 16]
+    let backoff = [1, 2, 4, 8, 16]
     for failure in 1...HeadTiming.maxModeAttempts {
         if failure > 1 { rig.advance(by: .seconds(backoff[failure - 2])) }
         rig.answerMode(.failed("no HiDPI mode"))
     }
     #expect(rig.effects.configureCount == HeadTiming.maxModeAttempts)
-    #expect(rig.effects.modeRetryDelays == backoff.map { Duration.seconds($0) })
+    #expect(rig.effects.modeRetryDelays == backoff.map { Delay.seconds($0) })
     #expect(!rig.clock.scheduled.contains { if case .modeRetry = $0 { true } else { false } })
     #expect(rig.status(0)?.problem?.hasPrefix("Default display mode unavailable") == true)
     #expect(rig.effects.savedModes.isEmpty)
@@ -1004,7 +1005,7 @@ func aRotationWhileScreenRecordingIsDeniedStartsNoCaptureAndStartsOneWhenItIsGra
     // Attempts at 0, 1, 3, 7, 15, 31, 61 and 91 s.
     rig.advance(by: .seconds(91))
     #expect(rig.effects.created.count == 8, "the first attempt and seven retries")
-    #expect(rig.effects.creationRetryDelays == [1, 2, 4, 8, 16, 30, 30, 30].map { Duration.seconds($0) })
+    #expect(rig.effects.creationRetryDelays == [1, 2, 4, 8, 16, 30, 30, 30].map { Delay.seconds($0) })
     #expect(rig.status(0)?.problem == "CGVirtualDisplay refused", "the refusal stays shown")
     #expect(rig.status(0)?.display == nil)
 

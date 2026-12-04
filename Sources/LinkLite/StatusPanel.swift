@@ -28,8 +28,10 @@ final class StatusPanelController {
         // The hosting view keeps a fixed, screen-tall size, pinned to the top of a flipped container;
         // the window only clips it. Resizing the host itself moves its layers with the bottom edge
         // until SwiftUI catches up, and during a disclosure SwiftUI animates that correction, so the
-        // header visibly drops and returns.
-        hosting.sizingOptions = []
+        // header visibly drops and returns. The option needs macOS 13.
+        if #available(macOS 13.0, *) {
+            hosting.sizingOptions = []
+        }
         panel = Panel()
         let container = TopAnchoredView()
         container.addSubview(hosting.view)

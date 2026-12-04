@@ -11,7 +11,8 @@ let engineLibDir = URL(fileURLWithPath: #filePath)
 
 let package = Package(
     name: "linklite",
-    platforms: [.macOS(.v14)],
+    // ScreenCaptureKit, which every capture runs on, arrived in macOS 12.3.
+    platforms: [.macOS("12.3")],
     products: [
         .executable(name: "dlprobe", targets: ["dlprobe"]),
         .executable(name: "LinkLite", targets: ["LinkLite"])

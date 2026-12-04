@@ -47,7 +47,7 @@ public struct HeadPlatform<Display: AnyObject & Sendable, Stream: Sendable> {
     public var saveConfiguredModes: @MainActor ([String]) -> Void
 
     /// Waits for a timer. Tests replace it with a gate that they open.
-    public var sleep: @Sendable (Duration) async -> Void
+    public var sleep: @Sendable (Delay) async -> Void
 
     public init(createDisplay: @escaping @MainActor (HeadMonitor, DisplayOrientation, [AttachedMonitor],
                                                      @escaping @MainActor () -> Void) -> DisplayCreation<Display>,
@@ -60,8 +60,8 @@ public struct HeadPlatform<Display: AnyObject & Sendable, Stream: Sendable> {
                 publishCursorTargets: @escaping @MainActor ([(spec: CursorTargetSpec, display: Display)]) -> Void,
                 savePreferences: @escaping @MainActor ([String: Int]) -> Void = { _ in },
                 saveConfiguredModes: @escaping @MainActor ([String]) -> Void = { _ in },
-                sleep: @escaping @Sendable (Duration) async -> Void = { duration in
-                    try? await Task.sleep(for: duration)
+                sleep: @escaping @Sendable (Delay) async -> Void = { duration in
+                    try? await duration.sleep()
                 }) {
         self.createDisplay = createDisplay
         self.startStream = startStream
@@ -316,7 +316,7 @@ public final class HeadRuntime<Display: AnyObject & Sendable, Stream: Sendable>:
             return .failed(notConfirmed.errorDescription ?? "Previous capture did not confirm it stopped")
         }
         if error is StreamStartTimedOut {
-            return .failed("Capture did not start within \(HeadTiming.captureOperationTimeout.components.seconds) s; retrying")
+            return .failed("Capture did not start within \(HeadTiming.captureOperationTimeout.wholeSeconds) s; retrying")
         }
         return platform.failure(error)
     }

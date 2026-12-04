@@ -231,7 +231,7 @@ Building / modifying
 Read CONTRIBUTING.md for Apple Silicon, macOS SDK/Xcode and Rust requirements.
 Python 3.9+ is also needed for the build-time notice collector (standard library only).
 From this extracted directory:
-  MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --offline --release --manifest-path engine/Cargo.toml
+  MACOSX_DEPLOYMENT_TARGET=12.3 cargo build --locked --offline --release --manifest-path engine/Cargo.toml
   scripts/build-app.sh
 
 The Cargo source configuration uses vendor/crates; the Rust dependency sources

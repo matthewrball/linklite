@@ -30,7 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.action = #selector(togglePanel)
         statusItem = item
 
-        model.toggleOpenAtLogin = { [weak self] in self?.toggleOpenAtLogin() }
+        if #available(macOS 13.0, *) {
+            model.toggleOpenAtLogin = { [weak self] in self?.toggleOpenAtLogin() }
+        }
         model.toggleAutomaticUpdates = { [weak self] in self?.toggleAutomaticUpdates() }
         model.checkForUpdates = { [weak self] in self?.checkForUpdates() }
         model.openScreenRecordingSettings = { [weak self] in self?.openScreenRecordingSettings() }
@@ -129,9 +131,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     isLive: head.hasUsableFrame
                 )
             }
-        let login = SMAppService.mainApp.status
-        model.openAtLogin = login == .enabled
-        model.loginNeedsApproval = login == .requiresApproval
+        if #available(macOS 13.0, *) {
+            let login = SMAppService.mainApp.status
+            model.openAtLogin = login == .enabled
+            model.loginNeedsApproval = login == .requiresApproval
+        }
         model.updatesAvailable = updates.isAvailable
         model.automaticUpdates = updates.automaticallyDownloadsUpdates
         model.canCheckForUpdates = updates.canCheckForUpdates
@@ -144,6 +148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @available(macOS 13.0, *)
     private func toggleOpenAtLogin() {
         let service = SMAppService.mainApp
         do {
