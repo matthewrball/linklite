@@ -422,8 +422,15 @@ pub(crate) struct Bits {
     nacc: u32,
     /// Which dialect of the shared unary code to emit; see [`Bits::unary`].
     coding: super::super::video_arm::CodeTables,
+    /// The dialect used inside [`Bits::colour_block_ac`].
+    ac_coding: super::super::video_arm::CodeTables,
 }
 impl Bits {
+    /// The same coder spelling AC escapes in `ac_coding`.
+    pub(crate) fn with_ac(self, ac_coding: super::super::video_arm::CodeTables) -> Self {
+        Self { ac_coding, ..self }
+    }
+
     /// A coder appending to `out` (normally empty, with capacity reserved by the caller).
     pub(crate) fn over(out: KVec<u8>, coding: super::super::video_arm::CodeTables) -> Self {
         Self {
@@ -431,6 +438,7 @@ impl Bits {
             acc: 0,
             nacc: 0,
             coding,
+            ac_coding: coding,
         }
     }
 
@@ -624,6 +632,25 @@ impl Bits {
     /// run-bit `0` for an insignificant coefficient else the magnitude escape. Chroma and luma
     /// use DIFFERENT codebook maxima (`CHROMA_AC_CMAX` / `AC_CMAX`) -- see `CHROMA_AC_CMAX`.
     pub(crate) fn colour_block_ac(
+        &mut self,
+        qcr: &[i32; COEFFS],
+        qcb: &[i32; COEFFS],
+        qy: &[i32; COEFFS],
+        lcr: usize,
+        lcb: usize,
+        ly: usize,
+        depth: Depth,
+    ) -> Result {
+        let outer = self.coding;
+        self.coding = self.ac_coding;
+        let result = self.colour_block_ac_inner(qcr, qcb, qy, lcr, lcb, ly, depth);
+        self.coding = outer;
+        result
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn colour_block_ac_inner(
         &mut self,
         qcr: &[i32; COEFFS],
         qcb: &[i32; COEFFS],

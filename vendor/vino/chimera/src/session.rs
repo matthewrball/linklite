@@ -29,6 +29,8 @@ const PERHEAD_PUSH_WAIT: Duration = Duration::from_millis(480);
 const EP84_DRAIN_READS: usize = 16;
 const SET_INTERFACE: u8 = 0x0b;
 const GET_DESCRIPTOR: u8 = 0x06;
+/// Shortest gap between Firefly kicks (about 30 a second); see `ControlSession::firefly_present`.
+const FIREFLY_MIN_KICK: Duration = Duration::from_millis(33);
 
 const STREAM_OPEN: [u8; 64] = [
     0x00, 0x00, 0x1c, 0x00, 0x02, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -102,6 +104,17 @@ pub struct ControlSession {
     /// from block zero after the stream has started reuses a keystream block the dock has already
     /// accounted for.
     video_seal_seq: [u32; MAX_CONNECTORS],
+    /// Frames kicked since the Firefly stream opened.
+    firefly_frames: u32,
+    /// The latest encoded strip at every position, so each Firefly kick carries a whole frame as
+    /// DLM's always do.
+    firefly_strips: std::collections::BTreeMap<(u16, u16), Vec<u8>>,
+    /// When the last Firefly frame was kicked, for pacing.
+    firefly_last_kick: Option<Instant>,
+    /// Where each strip lives in device memory.
+    firefly_memory: crate::firefly::Memory,
+    /// Whether a frame went out since the last settle refresh.
+    firefly_refresh_owed: bool,
     frame_seq: [u32; MAX_CONNECTORS],
     /// Per-head content shadow and retransmit ledger; see [`crate::scanout`].
     scanout: [crate::scanout::HeadScanout; MAX_CONNECTORS],
@@ -149,7 +162,7 @@ impl ControlSession {
         } else {
             profile
         };
-        device_open_preamble(&dock)?;
+        device_open_preamble(&dock, profile.name().starts_with("Firefly"))?;
         session_init(&dock)?;
         let mut keys = authenticate(&dock)?;
         let (wire_seq, inner_counter, video_keys, acknowledgements) =
@@ -168,6 +181,11 @@ impl ControlSession {
             programmed_mode: [(0, 0); MAX_CONNECTORS],
             mode_active: [false; MAX_CONNECTORS],
             video_seal_seq: [0; MAX_CONNECTORS],
+            firefly_frames: 0,
+            firefly_strips: std::collections::BTreeMap::new(),
+            firefly_last_kick: None,
+            firefly_memory: crate::firefly::Memory::new(),
+            firefly_refresh_owed: false,
             frame_seq: [0; MAX_CONNECTORS],
             scanout: core::array::from_fn(|_| crate::scanout::HeadScanout::new(profile)),
             cursor_shot: core::array::from_fn(|_| None),
@@ -223,6 +241,10 @@ impl ControlSession {
 
     /// Send the steady-state heartbeat and reap its paired reply.
     pub fn heartbeat(&mut self) -> Result<(), String> {
+        if self.firefly_native() {
+            // DLM keeps a Firefly alive with 0x14/0x0c status polls only.
+            return self.poll_status();
+        }
         let message =
             kvino::heartbeat(self.inner_counter).map_err(|e| format!("build heartbeat: {e}"))?;
         self.send_control(0x16, &message).map(|_| ())
@@ -247,9 +269,12 @@ impl ControlSession {
     /// Whether `head` still owes strip retransmissions, so the caller must re-present its last
     /// surface even with nothing new from the compositor. See [`crate::scanout`].
     pub fn owes_repaint(&self, head: u8) -> bool {
-        self.scanout
-            .get(usize::from(head))
-            .is_some_and(crate::scanout::HeadScanout::owes_retransmission)
+        // A Firefly with strips still waiting for device memory needs more kicks to place them.
+        (self.firefly_native() && self.firefly_memory.has_pending())
+            || self
+                .scanout
+                .get(usize::from(head))
+                .is_some_and(crate::scanout::HeadScanout::owes_retransmission)
     }
 
     /// Owe `head`'s recently changed strips another round to every dock buffer; see
@@ -449,7 +474,9 @@ impl ControlSession {
         // The bracket the timing is programmed inside. A connector arriving from a blank needs it
         // exactly as much as one being configured cold, because it is the sink that has to be
         // retrained onto the new timing.
-        self.send_marker(head, 0x2f, 1)?;
+        if !self.firefly_native() {
+            self.send_marker(head, 0x2f, 1)?;
+        }
         if let Some(state) = self.profile.pre_mode_sink_state() {
             self.send_marker(head, 0x2e, state)?;
         }
@@ -480,7 +507,9 @@ impl ControlSession {
         // fourth marker and the fifth, so the closing `2e 0` below is the last thing the dock sees
         // before pixels. A dock told to bring its sink up after a frame has already gone out has
         // been handed that frame with nothing scanning it out.
-        self.send_stream_prologue(head, &video_key, &video_nonce, width16, height16)?;
+        if !self.firefly_native() {
+            self.send_stream_prologue(head, &video_key, &video_nonce, width16, height16)?;
+        }
         self.wait_mode_offset(anchor, 20);
         self.send_marker(head, 0x2f, 1)?;
         self.poll_status()?;
@@ -504,6 +533,13 @@ impl ControlSession {
         self.programmed_mode[head_index] = (width16, height16);
         self.mode_restate_owed[head_index] = true;
         self.frame_seq[head_index] = 0;
+        // A Firefly takes memory-mapped strip lists instead of Ella framing; see `crate::firefly`.
+        if self.firefly_native() {
+            self.firefly_open(head, &video_key, &video_nonce)?;
+            self.mode_active[head_index] = true;
+            self.scanout[head_index].owe_keyframe();
+            return Ok(true);
+        }
         let mut carrier_seq: u32 = 0;
         // The frame that carries the stream's opening carries no report: the opening has just said
         // everything the report says, and a second copy spends a block the dock has accounted for.
@@ -598,6 +634,31 @@ impl ControlSession {
         if head_index >= self.connectors() {
             return Err(format!("invalid Vino head {head}"));
         }
+        // A prompter is read through its beam-splitter glass, which mirrors left and right, so a
+        // Firefly gets the surface pre-mirrored (`LINKLITE_FIREFLY_MIRROR=0` to show it as is).
+        let mirrored;
+        let mirrored_dirty: Vec<(usize, usize, usize, usize)>;
+        let (rgb, dirty) = if self.firefly_mirror() && width > 0 && height > 0 {
+            let bpp = rgb.len() / (width * height);
+            let row = width * bpp;
+            let mut out = vec![0u8; rgb.len()];
+            for (src, dst) in rgb.chunks_exact(row).zip(out.chunks_exact_mut(row)) {
+                for (s, d) in src.chunks_exact(bpp).zip(dst.chunks_exact_mut(bpp).rev()) {
+                    d.copy_from_slice(s);
+                }
+            }
+            mirrored = out;
+            mirrored_dirty = dirty
+                .unwrap_or(&[])
+                .iter()
+                .map(|&(x0, y0, x1, y1)| {
+                    (width - x1.min(width), y0, width - x0.min(width), y1)
+                })
+                .collect();
+            (mirrored.as_slice(), dirty.map(|_| mirrored_dirty.as_slice()))
+        } else {
+            (rgb, dirty)
+        };
         self.last_present = PresentTiming::default();
         let started = Instant::now();
         let plan = self.scanout[head_index].plan_dirty(width, height, rgb, dirty);
@@ -609,11 +670,22 @@ impl ControlSession {
         let mut mark = Instant::now();
         self.last_present.encode = mark - planned;
         let Some(frame) = encoded.map_err(build_error("video frame"))? else {
+            if self.firefly_native() && self.firefly_memory.has_pending() {
+                let sent = self.firefly_present(head, &[])?;
+                self.poll_status()?;
+                return Ok(sent);
+            }
             // Nothing moved and nothing is owed. DLM puts zero bytes on the wire here.
             self.poll_status()?;
             self.last_present.poll = mark.elapsed();
             return Ok(0);
         };
+        if self.firefly_native() {
+            let sent = self.firefly_present(head, &frame.records)?;
+            self.scanout[head_index].presented(&plan);
+            self.poll_status()?;
+            return Ok(sent);
+        }
 
         // Each presentation carries the same image with a freshly advanced trailer, whose phase
         // (`seq % dock_buffers`) is how the dock steps to the next buffer.
@@ -655,6 +727,7 @@ impl ControlSession {
         height: u32,
         bgra: &[u8],
     ) -> Result<(), String> {
+        if self.firefly_native() { return Ok(()); }
         let width = u16::try_from(width).map_err(|_| "cursor width exceeds the wire format")?;
         let height = u16::try_from(height).map_err(|_| "cursor height exceeds the wire format")?;
         let create = kvino::cursor_create(self.inner_counter, head, width, height)
@@ -683,6 +756,7 @@ impl ControlSession {
     /// compositor will not resend a shape that has not changed, so the pointer has to be replayed
     /// from here or the connector simply has none.
     fn rearm_cursor(&mut self, head: u8) -> Result<(), String> {
+        if self.firefly_native() { return Ok(()); }
         let Some(shot) = self
             .cursor_shot
             .get(usize::from(head))
@@ -700,6 +774,7 @@ impl ControlSession {
 
     /// Move a previously uploaded cursor.
     pub fn move_cursor(&mut self, head: u8, x: i32, y: i32) -> Result<(), String> {
+        if self.firefly_native() { return Ok(()); }
         let x = u16::try_from(x.clamp(0, i32::from(u16::MAX)))
             .map_err(|_| "cursor x position exceeds the wire format")?;
         let y = u16::try_from(y.clamp(0, i32::from(u16::MAX)))
@@ -720,6 +795,7 @@ impl ControlSession {
     /// Parking it off-screen instead leaves a ghost pointer at the top-left of the panel: the dock
     /// wraps an out-of-range origin rather than clipping the cursor away.
     pub fn hide_cursor(&mut self, head: u8) -> Result<(), String> {
+        if self.firefly_native() { return Ok(()); }
         let message = kvino::cursor_move(self.inner_counter, head, 0, 0, false)
             .map_err(build_error("cursor hide"))?;
         self.send_control(0x1a, &message)?;
@@ -887,6 +963,133 @@ impl ControlSession {
         wait_until(anchor, Duration::from_millis(offset_ms));
     }
 
+    /// Whether to mirror the surface left to right. A prompter is read through beam-splitter
+    /// glass, which mirrors it, so a Firefly gets the surface pre-mirrored;
+    /// `LINKLITE_FIREFLY_MIRROR=0` shows it as is.
+    fn firefly_mirror(&self) -> bool {
+        self.firefly_native()
+            && std::env::var("LINKLITE_FIREFLY_MIRROR").map_or(true, |v| v != "0")
+    }
+
+    /// Whether this session drives a Firefly with its native memory-mapped framing.
+    fn firefly_native(&self) -> bool {
+        self.profile.name().starts_with("Firefly")
+    }
+
+    /// Seal `body` as a type-4 record on the video stream sub, advancing the stream's block
+    /// counter by the body's blocks.
+    fn firefly_seal(
+        &mut self,
+        head: u8,
+        key: &[u8; 16],
+        nonce: &[u8; 8],
+        aux: u16,
+        body: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let head_index = usize::from(head);
+        let seq = self.video_seal_seq[head_index];
+        self.video_seal_seq[head_index] = seq.wrapping_add(body.len().div_ceil(16) as u32);
+        let size = (16 + body.len() + 16 - 4) as u16;
+        let mut hdr = [0u8; 16];
+        hdr[2..4].copy_from_slice(&size.to_le_bytes());
+        hdr[4..8].copy_from_slice(&4u32.to_le_bytes());
+        hdr[8..10].copy_from_slice(&(0x08u16 + u16::from(head)).to_le_bytes());
+        hdr[10..12].copy_from_slice(&aux.to_le_bytes());
+        hdr[12..16].copy_from_slice(&seq.to_le_bytes());
+        kvino::seal_livemac(key, nonce, &hdr, body).map_err(build_error("firefly seal"))
+    }
+
+    /// Open a Firefly stream the way DLM does: the sealed opener and decoder configuration, the
+    /// announce, then the record that lists and runs the configuration.
+    fn firefly_open(&mut self, head: u8, key: &[u8; 16], nonce: &[u8; 8]) -> Result<(), String> {
+        let mut random = [0u8; 10];
+        kvino::rng::fill(&mut random);
+        let opener = crate::firefly::opener_body(&random);
+        let opener = self.firefly_seal(head, key, nonce, 0x0a, &opener)?;
+        let (config, config_items) = crate::firefly::config();
+        let (config, config_aux) = crate::firefly::pad16(config);
+        let config = self.firefly_seal(head, key, nonce, config_aux, &config)?;
+        for record in [
+            opener,
+            config,
+            crate::firefly::announce_record(),
+            crate::firefly::config_kick_record(&config_items),
+        ] {
+            self.send_plain_video(head, &record)?;
+        }
+        self.firefly_frames = 0;
+        self.firefly_strips.clear();
+        self.firefly_memory = crate::firefly::Memory::new();
+        Ok(())
+    }
+
+    /// Draw one encoded frame on a Firefly: upload the strips that changed into free device
+    /// memory and kick a list of every strip on the panel ([`crate::firefly::Memory`]).
+    fn firefly_present(&mut self, head: u8, records: &[Vec<u8>]) -> Result<usize, String> {
+        let (key, nonce) = self
+            .video_key(usize::from(head))
+            .ok_or_else(|| format!("invalid Vino head {head}"))?;
+        let mut fresh: Vec<((u16, u16), Vec<u8>)> = Vec::new();
+        for item in crate::firefly::items_from_ella(records) {
+            if let Some(at) = crate::firefly::strip_position(&item) {
+                if self.firefly_strips.get(&at) != Some(&item) {
+                    fresh.push((at, item.clone()));
+                    self.firefly_strips.insert(at, item);
+                }
+            }
+        }
+        // A repaint that carries nothing new would only re-kick the same picture; DLM never does
+        // that, and on the panel it shows as shimmer. Once the surface has settled, though, kick
+        // the full list once more: a kick the device missed or cut short during motion would
+        // otherwise leave stale strips on the panel until something else changes.
+        let refresh = fresh.is_empty() && self.firefly_frames > 0 && self.firefly_refresh_owed;
+        let catching_up = self.firefly_memory.has_pending();
+        if fresh.is_empty() && self.firefly_frames > 0 && !refresh && !catching_up {
+            return Ok(0);
+        }
+        self.firefly_refresh_owed = !refresh;
+        let frame = self.firefly_memory.frame(&fresh, &self.firefly_strips);
+        let header = if frame.header.is_empty() {
+            Vec::new()
+        } else {
+            self.firefly_seal(head, &key, &nonce, frame.header_aux, &frame.header)?
+        };
+        const TRANSFER_SIZE: usize = 65_536;
+        let mut transfers: Vec<Vec<u8>> = Vec::new();
+        let mut chunk: Vec<u8> = Vec::with_capacity(TRANSFER_SIZE);
+        for record in std::iter::once(&header)
+            .filter(|h| !h.is_empty())
+            .chain(frame.records.iter())
+        {
+            if !chunk.is_empty() && chunk.len() + record.len() > TRANSFER_SIZE {
+                transfers.push(std::mem::take(&mut chunk));
+            }
+            chunk.extend_from_slice(record);
+        }
+        if !chunk.is_empty() {
+            transfers.push(chunk);
+        }
+        let sent = transfers.iter().map(Vec::len).sum();
+        // Kicks at least FIREFLY_MIN_KICK apart: the device decodes a full list per kick, and
+        // the panel stayed steadiest at this pace on the Prompter XL.
+        if let Some(last) = self.firefly_last_kick {
+            let since = last.elapsed();
+            if since < FIREFLY_MIN_KICK {
+                std::thread::sleep(FIREFLY_MIN_KICK - since);
+            }
+        }
+        self.submit_video(head, &transfers)?;
+        self.firefly_last_kick = Some(Instant::now());
+        if self.firefly_frames == 0 {
+            // DLM closes the sink bracket (2f = 0) right after the first frame of a stream, about
+            // 70 ms after it; the Prompter keeps its panel dark until it does.
+            std::thread::sleep(Duration::from_millis(70));
+            self.send_marker(head, 0x2f, 0)?;
+        }
+        self.firefly_frames = self.firefly_frames.wrapping_add(1);
+        Ok(sent)
+    }
+
     /// Write one already-framed record straight to the control endpoint.
     ///
     /// The stream prologue of a dock that shares its pipes is built as a complete record -- the
@@ -928,13 +1131,13 @@ pub fn run_coldstart() {
     }
 }
 
-fn device_open_preamble(dock: &Dock) -> Result<(), String> {
+fn device_open_preamble(dock: &Dock, firefly: bool) -> Result<(), String> {
     dock.claim_interface(1)
         .map_err(|e| format!("claim interface 1: {e}"))?;
     let _ = dock.vendor_in(0xfe, 0, 1, 16);
     let _ = dock.vendor_in(0xfc, 0, 1, 3);
     let _ = dock.std_out_iface(SET_INTERFACE, 0, 1, &[], CONTROL_TIMEOUT);
-    dock.vendor_out(0x24, 3, 0, &[])
+    dock.vendor_out(0x24, if firefly { 0 } else { 3 }, 0, &[])
         .map_err(|e| format!("start dock application: {e}"))?;
     dock.vendor_in(0x22, 1, 0, 28)
         .map_err(|e| format!("read dock state: {e}"))?;
@@ -1161,7 +1364,7 @@ fn configure_control(
     // the reply to `0x15/0x0b`, before the connector-selecting records -- doing it after
     // finalisation instead moves the same requests tens of messages later and the dock never
     // starts its pipes.
-    if profile.commits_video_before_connector_records() {
+    if profile.commits_video_before_connector_records() && !profile.name().starts_with("Firefly") {
         commit_video_engine(dock)?;
     }
 
@@ -1195,7 +1398,37 @@ fn configure_control(
                 .iter()
                 .map(move |&(id, sub)| (id, sub, head))
         });
+    // Firefly finalises differently (DLM 6.3 against a Prompter XL): 21 indexed 0x18/0x48 records,
+    // then 0x16/0x57, 0x15/0x07 and a bare 0x14/0x00.
+    let firefly_finalize: Vec<(u16, u16, Vec<u8>)> = if profile.name().starts_with("Firefly")
+        && authenticated[0]
+    {
+        let mut records: Vec<(u16, u16, Vec<u8>)> =
+            (0u8..=0x14).map(|i| (0x0018, 0x0048, vec![i, 0, 0, 0])).collect();
+        records.push((0x0016, 0x0057, vec![0, 1]));
+        records.push((0x0015, 0x0007, vec![1]));
+        records.push((0x0014, 0x0000, vec![]));
+        records
+    } else {
+        Vec::new()
+    };
+    let use_firefly_finalize = !firefly_finalize.is_empty();
+    for (id, sub, prefix) in firefly_finalize {
+        let mut content = [0; 32];
+        content[..2].copy_from_slice(&id.to_le_bytes());
+        content[2..4].copy_from_slice(&sub.to_le_bytes());
+        content[4..6].copy_from_slice(&inner_counter.to_le_bytes());
+        kvino::rng::fill(&mut content[22..]);
+        content[22..22 + prefix.len()].copy_from_slice(&prefix);
+        send_interactive(dock, keys, id, wire_seq, &content)?;
+        acknowledgements += drain_acknowledgements(dock, 2);
+        inner_counter = inner_counter.wrapping_add(1);
+        wire_seq += 2;
+    }
     for (id, sub, selector) in finalize {
+        if use_firefly_finalize {
+            break;
+        }
         let mut content = [0; 32];
         content[..2].copy_from_slice(&id.to_le_bytes());
         content[2..4].copy_from_slice(&sub.to_le_bytes());
@@ -1213,7 +1446,8 @@ fn configure_control(
         wire_seq += 2;
     }
 
-    if !profile.commits_video_before_connector_records() {
+    let firefly = profile.name().starts_with("Firefly");
+    if !firefly && !profile.commits_video_before_connector_records() {
         dock.vendor_out(0x24, 0, 0, &[])
             .map_err(|e| format!("commit encrypted session: {e}"))?;
         dock.vendor_in(0x22, 1, 0, 28)
@@ -1223,7 +1457,7 @@ fn configure_control(
     // The other placement: a dock that wants its video engine brought up once the session is
     // finalised gets it here. Skipping it entirely, which is what happened while only the boundary
     // placement was implemented, leaves such a dock with its pipes never started.
-    if !profile.commits_video_before_connector_records() {
+    if !firefly && !profile.commits_video_before_connector_records() {
         commit_video_engine(dock)?;
     }
 
@@ -1239,8 +1473,10 @@ fn commit_video_engine(dock: &Dock) -> Result<(), String> {
     dock.clear_video_halt(0)
         .map_err(|e| format!("clear video endpoint 0: {e}"))?;
     std::thread::sleep(Duration::from_millis(13));
-    dock.clear_video_halt(1)
-        .map_err(|e| format!("clear video endpoint 1: {e}"))?;
+    if dock.connectors() > 1 {
+        dock.clear_video_halt(1)
+            .map_err(|e| format!("clear video endpoint 1: {e}"))?;
+    }
     dock.vendor_out(0x24, 0, 0, &[])
         .map_err(|e| format!("commit encrypted session: {e}"))?;
     dock.vendor_in(0x22, 1, 0, 28)
@@ -1318,6 +1554,23 @@ fn configure_head(
             v_ack = Some(tail);
         }
 
+        // Firefly (measured against DLM 6.3 on a Prompter XL): no per-head 0x14/0x30, whose counter
+        // slot goes unused, and the strm2 message is preceded by a clear type-2 record that opens
+        // the video channel the way `04 00 06 00` opens the control channel.
+        let firefly = profile.name().starts_with("Firefly");
+        if firefly && index == 7 {
+            *inner_counter = inner_counter.wrapping_add(1);
+            continue;
+        }
+        if firefly && index == 8 {
+            let mut open = [0u8; 32];
+            open[2..4].copy_from_slice(&0x1cu16.to_le_bytes());
+            open[4] = 0x02;
+            open[8] = 0x08u8.wrapping_add(head);
+            open[16] = 0x08u8.wrapping_add(head);
+            open[18] = 0x06;
+            send_plain(dock, &open)?;
+        }
         let content = if id == 0x0026 {
             kvino::stream_manage_restatement(profile, *inner_counter, head)
                 .map_err(build_error("stream-manage restatement"))?
@@ -1371,7 +1624,7 @@ fn configure_head(
                     // 0x06 and 0x10, and the four-connector one sends 0x0c.
                     content[24] = profile.strm2_marker();
                     content[25] = head * 4;
-                    content[26] = 0x04;
+                    content[26] = if firefly { 0x08 } else { 0x04 };
                     kvino::rng::fill(&mut content[27..]);
                 }
                 _ => {}

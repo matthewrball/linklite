@@ -74,6 +74,9 @@ pub(crate) struct Geometry {
     /// The same profile field states the dock's code tables in its stream configuration, so
     /// the code vino emits and the code it declares cannot drift apart.
     coding: super::super::video_arm::CodeTables,
+    /// The dialect of the AC escapes alone, where a decoder states its two AC tables in a form
+    /// that differs from the rest (a Firefly reads wide AC and narrow everything else).
+    ac_coding: super::super::video_arm::CodeTables,
 }
 impl Geometry {
     /// Build a dock's geometry from its profile.
@@ -103,6 +106,7 @@ impl Geometry {
             steady_sub_bit: 0,
             depth: Depth::Eight,
             coding: super::super::video_arm::CodeTables::Wide,
+            ac_coding: super::super::video_arm::CodeTables::Wide,
         }
     }
 
@@ -114,7 +118,16 @@ impl Geometry {
 
     /// Select the bitstream dialect; see [`Geometry::coding`].
     pub(crate) fn with_coding(self, coding: super::super::video_arm::CodeTables) -> Self {
-        Self { coding, ..self }
+        Self {
+            coding,
+            ac_coding: coding,
+            ..self
+        }
+    }
+
+    /// Spell the AC escapes in `ac_coding` while everything else keeps [`Geometry::coding`].
+    pub(crate) fn with_ac_coding(self, ac_coding: super::super::video_arm::CodeTables) -> Self {
+        Self { ac_coding, ..self }
     }
 
     /// The same geometry with the steady-state record bit set; see
@@ -208,6 +221,7 @@ pub(crate) const RIDGE_GEOMETRY: Geometry = Geometry {
     steady_sub_bit: 0,
     depth: Depth::Eight,
     coding: super::super::video_arm::CodeTables::Wide,
+    ac_coding: super::super::video_arm::CodeTables::Wide,
 };
 
 /// `log2(DIM)`, so a block index splits into (x, y) by shift and mask rather than division.
@@ -384,7 +398,7 @@ impl StripCoder {
         let scratch = KVec::with_capacity(STRIP_SCRATCH, GFP_KERNEL)?;
         Ok(Self {
             geometry,
-            bits: Bits::over(scratch, geometry.coding()),
+            bits: Bits::over(scratch, geometry.coding()).with_ac(geometry.ac_coding),
             row0_len: 0,
             lasts: [(0, 0, 0); STRIP_BLOCKS],
             dcs: [(0, 0, 0); STRIP_BLOCKS],

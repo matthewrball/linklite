@@ -444,7 +444,8 @@ pub mod bindings {
         }
         let numerator = mode.clock as u64 * 1000;
         let denominator = mode.htotal as u64 * mode.vtotal as u64;
-        numerator.div_ceil(denominator) as i32
+        // DIV_ROUND_CLOSEST, as the kernel's drm_mode_vrefresh does.
+        ((numerator + denominator / 2) / denominator) as i32
     }
 }
 
