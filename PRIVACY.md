@@ -1,6 +1,6 @@
 # Privacy Policy
 
-_Last updated: November 4, 2026 · Applies to the LinkLite macOS application._
+_Last updated: December 12, 2026 · Applies to the LinkLite macOS application._
 
 LinkLite is a free, open-source macOS app. It has no account system, analytics SDK, advertising, crash reporter, or telemetry. Its only network connections are update checks and downloads from GitHub. It does not send your settings, display information, usage statistics, or screen contents to its maintainer or to anyone else.
 
@@ -21,12 +21,18 @@ Many docks also contain an Ethernet adapter. LinkLite sends no traffic through i
 
 macOS has no public way for an app to provide a display, so LinkLite creates a virtual display for each monitor on the dock and reads its pixels back with ScreenCaptureKit, which macOS gates behind the Screen Recording permission. DisplayLink Manager works the same way.
 
-LinkLite uses that permission only to capture the virtual displays it created for the dock. It asks macOS for the list of displays only to find its own, and never captures your built-in screen, other monitors, or individual windows. Captured pixels are compressed in memory and sent to the dock over USB. They are never written to disk or sent anywhere else.
+For automatic split displays, LinkLite checks the dock model, firmware, connected ports and timing. On an HP USB-C Dock G5 it also reads both monitor descriptions. On a Dell WD19 or Lenovo 40AN it reads the display information the dock sends to the Mac. The manual wide-display option checks the connected monitor count. LinkLite combines the two virtual desktops locally into one DisplayPort signal for the dock to split. It doesn't capture the combined output or save frames to disk.
+
+LinkLite uses that permission only to capture the virtual displays it created for the dock. It asks macOS for the list of displays only to find its own, and never captures your built-in screen, other monitors, or individual windows. On DisplayLink hardware, captured pixels are compressed in memory and sent to the dock over USB. They are never written to disk or sent anywhere else.
+
+For split displays, choosing **Stop Sharing** in macOS turns off both desktops. They stay off until you turn extension back on in LinkLite for that dock model or wide display.
 
 ## Data kept on your Mac
 
 LinkLite stores its settings in its preferences (`UserDefaults`, domain `com.ball.linklite`):
 
+- `DisableG5Extension` and `SwapG5Outputs`, with separate `WD19` and `40AN` versions: whether you turned off extension or swapped the outputs for each dock model.
+- `ExtendSpan` and `SwapSpan`, keyed by the macOS display UUID: your opt-in and left/right choice for each other wide display.
 - `ConfiguredMonitors`: a list of monitor identities, each made of the monitor's vendor ID, product code, and serial number as reported in its EDID (or a hash of the serial text, for monitors that report their serial only as text). LinkLite applies its default "looks like" resolution to a monitor the first time it sees it and records the monitor here, so a resolution you choose later in System Settings is not overwritten.
 - `DisplayIdentityRecords`: for monitors whose EDIDs report the same identity, which dock socket owns that identity, which identities were seen twice, and the serial number derived for each socket. It holds only identity values and dock socket numbers: no monitor names, EDID contents or settings.
 - Sparkle's update state, under keys starting with `SU`: when it last checked, whether updates download automatically, and a random number Sparkle uses locally to stagger phased rollouts. None of it is sent anywhere.

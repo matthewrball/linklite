@@ -8,6 +8,7 @@
 #define CDLLITE_H
 
 #include "../../../engine/include/dllite.h"
+#include "G5Displays.h"
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>

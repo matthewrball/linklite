@@ -9,7 +9,7 @@ import SwiftUI
 @MainActor
 final class PanelModel: ObservableObject {
     enum Status: Equatable {
-        case starting, searching, connected, retrying, needsPermission
+        case starting, searching, connected, retrying, needsPermission, g5
     }
 
     struct Monitor: Identifiable, Equatable {
@@ -34,6 +34,12 @@ final class PanelModel: ObservableObject {
     /// Shown in place of the subtitle while a capture's stop is unconfirmed. Nil when none is.
     @Published var stopProblem: String?
     @Published var monitors: [Monitor] = []
+    @Published var g5: G5State = .absent
+    @Published var g5Enabled = false
+    @Published var splitDock: DockModel?
+    var toggleG5: () -> Void = {}
+    var swapG5: () -> Void = {}
+    var retryG5: () -> Void = {}
     @Published var openAtLogin = false
     @Published var loginNeedsApproval = false
     @Published var updatesAvailable = false
@@ -79,11 +85,30 @@ struct PanelView: View {
             if !model.monitors.isEmpty {
                 VStack(spacing: 6) {
                     ForEach(model.monitors) { monitor in
-                        MonitorCard(monitor: monitor) { model.setOrientation(monitor.id, $0) }
-                            .transition(DisclosureMotion.reveal)
+                        MonitorCard(monitor: monitor, allowsRotation: model.g5 == .absent) {
+                            model.setOrientation(monitor.id, $0)
+                        }
+                        .transition(DisclosureMotion.reveal)
                     }
                 }
                 .transition(DisclosureMotion.reveal)
+            }
+            if model.g5 != .absent {
+                VStack(spacing: 0) {
+                    SettingRow(symbol: "display.2",
+                               title: model.splitDock.map { "Extend \($0.rawValue) displays" } ?? "Use two desktops",
+                               subtitle: nil, isOn: model.g5Enabled, action: model.toggleG5)
+                    if model.g5 == .live {
+                        Button(action: model.swapG5) {
+                            Label("Swap left and right", systemImage: "arrow.left.arrow.right")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 6)
+                    }
+                }
+                .padding(.vertical, 4)
+                .card()
             }
             if model.isSettingsExpanded, model.toggleOpenAtLogin != nil || model.updatesAvailable {
                 settings.transition(DisclosureMotion.reveal)
@@ -118,6 +143,7 @@ struct PanelView: View {
         .animation(disclosureAnimation, value: model.status)
         .animation(disclosureAnimation, value: model.message)
         .animation(disclosureAnimation, value: model.monitors)
+        .animation(disclosureAnimation, value: model.g5)
         .animation(disclosureAnimation, value: model.loginNeedsApproval)
         .animation(disclosureAnimation, value: model.updatesAvailable)
         .padding(Self.shadowMargin)
@@ -223,7 +249,7 @@ private struct StatusCard: View {
                     Text(subtitle)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(model.status == .g5 ? nil : 2)
                         .fixedSize(horizontal: false, vertical: true)
                         .transition(.opacity)
                 }
@@ -234,6 +260,9 @@ private struct StatusCard: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .transition(.opacity)
+            } else if case .failed = model.g5 {
+                Button("Retry", action: model.retryG5)
+                    .controlSize(.small)
             }
         }
         .padding(12)
@@ -255,6 +284,7 @@ private struct StatusCard: View {
         case .connected: "Connected"
         case .retrying: "Reconnecting"
         case .needsPermission: "Screen Recording needed"
+        case .g5: model.splitDock?.title ?? "Wide DisplayPort output"
         }
     }
 
@@ -270,6 +300,19 @@ private struct StatusCard: View {
                 : "\(count) monitor\(count == 1 ? "" : "s") on your DisplayLink dock"
         case .needsPermission:
             return "LinkLite captures only the displays it creates for your dock."
+        case .g5:
+            switch model.g5 {
+            case .absent: return nil
+            case .disabled:
+                return model.splitDock == nil
+                    ? "Only turn this on if your dock sends a different half of 3840 × 1080 to each monitor."
+                    : "Extended desktops are off."
+            case .waiting: return "Waiting for both 1080p monitors."
+            case .connecting: return "Setting up two desktops…"
+            case .live: return "Two extended desktops"
+            case .paused: return "Reconnecting displays…"
+            case .failed(let message): return message
+            }
         case .starting:
             return nil
         case .searching where model.message.isEmpty || model.message.hasPrefix("Looking for"):
@@ -283,12 +326,16 @@ private struct StatusCard: View {
     private var color: Color {
         switch model.status {
         case .connected: mint
+        case .g5: model.g5 == .live ? mint : .secondary
         case .needsPermission: .red
         case .starting, .searching, .retrying: .orange
         }
     }
 
-    private var pulsing: Bool { model.status != .connected && model.status != .needsPermission }
+    private var pulsing: Bool {
+        if model.status == .g5 { return model.g5 == .connecting }
+        return model.status != .connected && model.status != .needsPermission
+    }
 
     /// 1 at the top of the breath (and whenever the light is steady), 0 at the bottom.
     private var breath: Double { pulsing && !breathe ? 0 : 1 }
@@ -333,6 +380,7 @@ private struct StatusOrb: View {
 
 private struct MonitorCard: View {
     let monitor: PanelModel.Monitor
+    let allowsRotation: Bool
     let setOrientation: (DisplayOrientation) -> Void
 
     /// The card's second line, or nil while a head waits for its identity: the wait needs more words than the
@@ -400,7 +448,9 @@ private struct MonitorCard: View {
             // Fills the row itself rather than leaning on a Spacer: the menu and pill stay pinned
             // right and aligned across cards, and the detail line keeps the gap a Spacer would eat.
             .frame(maxWidth: .infinity, alignment: .leading)
-            RotationMenu(monitorName: monitor.name, orientation: monitor.orientation, choose: setOrientation)
+            if allowsRotation {
+                RotationMenu(monitorName: monitor.name, orientation: monitor.orientation, choose: setOrientation)
+            }
             if monitor.waiting {
                 Text("Waiting")
                     .font(.system(size: 10.5, weight: .semibold))

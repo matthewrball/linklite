@@ -4,6 +4,13 @@ All notable changes to LinkLite are documented here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Added (experimental)
+
+- Two independent 1080p60 desktops on the HP USB-C Dock G5 (VMM5323 05.05.005). LinkLite matches monitor timings rather than a specific brand, remembers left and right, and can restore the original output. Tested with two HP VH240a monitors.
+- Experimental automatic setup for [specific Dell WD19 and Lenovo ThinkPad 40AN firmware](README.md#dell-wd19-and-lenovo-thinkpad-40an-on-mac). Neither dock has been physically tested with LinkLite. Each model remembers its own extension and left/right settings.
+- **Use two desktops** on other DisplayPort docks that already split a 3840 × 1080, 60 Hz signal across two monitors. This is opt-in and doesn't enable general DisplayPort MST support.
+- When one monitor leaves an enabled wide display, LinkLite keeps checking for its return even if macOS doesn't announce a new display.
+
 ## [0.3.20] - 2026-12-12
 
 ### Added (experimental)
