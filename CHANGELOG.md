@@ -4,12 +4,15 @@ All notable changes to LinkLite are documented here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.3.21] - 2026-12-12
+
 ### Added (experimental)
 
 - Two independent 1080p60 desktops on the HP USB-C Dock G5 (VMM5323 05.05.005). LinkLite matches monitor timings rather than a specific brand, remembers left and right, and can restore the original output. Tested with two HP VH240a monitors.
 - Experimental automatic setup for [specific Dell WD19 and Lenovo ThinkPad 40AN firmware](README.md#dell-wd19-and-lenovo-thinkpad-40an-on-mac). Neither dock has been physically tested with LinkLite. Each model remembers its own extension and left/right settings.
 - **Use two desktops** on other DisplayPort docks that already split a 3840 × 1080, 60 Hz signal across two monitors. This is opt-in and doesn't enable general DisplayPort MST support.
 - When one monitor leaves an enabled wide display, LinkLite keeps checking for its return even if macOS doesn't announce a new display.
+- Choosing **Stop Sharing** in macOS turns off both split desktops until you enable them again. If the original display can't be restored at quit, LinkLite lets you retry before exiting.
 
 ## [0.3.20] - 2026-12-12
 
@@ -211,6 +214,7 @@ First tester build, released as **DisplayLink Lite**.
 - A still screen stays clean, with no stale boxes or flickering patches: changed areas get a follow-up pass once the screen settles, and frames cycle through all three of the dock's buffers.
 - Heavy motion (for example App Exposé on two 4K monitors) does not reset the dock: video across both monitors is held to 100 MB/s.
 
+[0.3.21]: https://github.com/matthewrball/linklite/compare/v0.3.20...v0.3.21
 [0.3.20]: https://github.com/matthewrball/linklite/compare/v0.3.19...v0.3.20
 [0.3.19]: https://github.com/matthewrball/linklite/compare/v0.3.18...v0.3.19
 [0.3.18]: https://github.com/matthewrball/linklite/compare/v0.3.17...v0.3.18

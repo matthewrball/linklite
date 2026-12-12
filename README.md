@@ -11,7 +11,7 @@
   One small macOS menu-bar app. No login-window agent, no telemetry. Automatic updates.
   <br><br>
   <a href="#hp-usb-c-dock-g5-monitors-mirroring-on-mac">HP USB-C Dock G5 monitors mirroring on Mac?</a><br>
-  Try two independent 1080p desktops over one USB-C cable. Experimental, source build only.<br>
+  Try two independent 1080p desktops over one USB-C cable. Experimental in <a href="https://github.com/matthewrball/linklite/releases">LinkLite 0.3.21</a> and later.<br>
   <a href="#dell-wd19-and-lenovo-thinkpad-40an-on-mac">Dell WD19 and Lenovo ThinkPad 40AN</a> ·
   <a href="#other-mst-docks-and-monitors-on-mac">Other MST docks and monitors</a>
 </p>
@@ -51,9 +51,9 @@ If both external monitors show the same picture but **System Settings → Displa
 
 **LinkLite gives each monitor its own 1920 × 1080 desktop at 60 Hz.** Drag a window from one monitor to the other, or put a different app full screen on each. Your MacBook stays a third display. Both monitors stay plugged into the G5.
 
-**Experimental, not in the v0.3.20 download.** Tested on an Apple M5 Pro MacBook Pro running macOS 26.6, an HP USB-C Dock G5 (dock firmware 1.0.13.0, Synaptics VMM5323 05.05.005) and two HP VH240a monitors. Automatic setup checks the G5 board, hub firmware, port pair and both monitor timings. This is **not general MST support for macOS**.
+**Experimental in LinkLite 0.3.21 and later.** Tested on an Apple M5 Pro MacBook Pro running macOS 26.6, an HP USB-C Dock G5 (dock firmware 1.0.13.0, Synaptics VMM5323 05.05.005) and two HP VH240a monitors. Automatic setup checks the G5 board, hub firmware, port pair and both monitor timings. This is **not general MST support for macOS**.
 
-1. [Build LinkLite from source](CONTRIBUTING.md#getting-set-up). Leave the MacBook open as your main display, with just the G5 connected for video. Start with the external display set to 1920 × 1080 at 60 Hz, not mirrored to the MacBook.
+1. [Install LinkLite 0.3.21 or later](#install). Leave the MacBook open as your main display, with just the G5 connected for video. Start with the external display set to 1920 × 1080 at 60 Hz, not mirrored to the MacBook.
 2. Open LinkLite and allow [Screen Recording](#why-does-linklite-need-screen-recording). LinkLite detects the pair automatically. Turn on **Open at login** to start it when you sign in.
 3. Look for **LinkLite Left** and **LinkLite Right** above the laptop in Displays. If they're reversed, choose **Swap left and right** in LinkLite. Turn off **Extend G5 displays** or quit LinkLite to restore the original output.
 
@@ -63,7 +63,7 @@ Choosing **Stop Sharing** in macOS turns off both desktops until you turn extens
 
 ## Dell WD19 and Lenovo ThinkPad 40AN on Mac
 
-**Experimental, source build only.** If your two monitors mirror each other, LinkLite can now try to switch these docks to two desktops automatically. **Neither model has been tested with LinkLite on physical hardware.** The automatic path targets these specific Synaptics hubs, not every dock with a similar name.
+**Experimental in LinkLite 0.3.21 and later.** If your two monitors mirror each other, LinkLite can try to switch these docks to two desktops automatically. **Neither model has been tested with LinkLite on physical hardware.** The automatic path targets these specific Synaptics hubs, not every dock with a similar name.
 
 | Dock | Hub and board | Hub firmware |
 | --- | --- | --- |
@@ -141,7 +141,8 @@ The tradeoff: DisplayLink Manager compresses video on the GPU; LinkLite compress
 | | Status |
 |---|---|
 | Humanscale M/Connect 2 (DL-6xxx "Ridge") | Historically tested with two 4K60 monitors; v0.3.7+ hardware requalification pending |
-| [HP USB-C Dock G5](#hp-usb-c-dock-g5-monitors-mirroring-on-mac) (VMM5323 05.05.005) | Experimental, source only: two HP VH240a monitors, independent 1080p60 desktops |
+| [HP USB-C Dock G5](#hp-usb-c-dock-g5-monitors-mirroring-on-mac) (VMM5323 05.05.005) | Experimental: two HP VH240a monitors, independent 1080p60 desktops |
+| [Dell WD19 and Lenovo ThinkPad 40AN](#dell-wd19-and-lenovo-thinkpad-40an-on-mac) | Experimental: specific firmware and port pairs only, not hardware-tested |
 | [Other DisplayPort MST docks](#other-mst-docks-and-monitors-on-mac) | Experimental, opt-in: requires an existing 3840 × 1080 hardware split across two monitors |
 | Dell D6000 and other DL-6xxx docks | Same protocol family; not individually certified |
 | DL-3xxx ("Ella") and DL-7400 ("Navarro") docks | Recognised by the protocol core; untested on macOS |
