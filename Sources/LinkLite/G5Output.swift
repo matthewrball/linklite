@@ -158,34 +158,35 @@ final class G5Output {
             guard independent(id, width: 3840), $0.backingScaleFactor == 1,
                 let mode = CGDisplayCopyDisplayMode(id), SplitLink.wide(mode) else { return false }
             switch link {
-            case .g5: return Self.isG5Output(id)
+            case .managed(let dock): return Self.isOutput(id, for: dock.model)
             case .span(let display, let uuid, _): return id == display && SplitLink.uuid(id) == uuid
             }
         }
     }
 
-    private static func isG5Output(_ id: CGDirectDisplayID) -> Bool {
-        CGDisplayVendorNumber(id) == 0x220e && CGDisplayModelNumber(id) == 0x5353
+    private static func isOutput(_ id: CGDirectDisplayID, for model: DockModel) -> Bool {
+        CGDisplayVendorNumber(id) == model.outputVendor && CGDisplayModelNumber(id) == model.outputProduct
     }
 
-    private static func g5Input(_ screen: NSScreen) -> Bool {
+    private static func managedInput(_ screen: NSScreen, for model: DockModel) -> Bool {
         let id = screen.displayID
-        return screen.backingScaleFactor == 1 && CGDisplayCopyDisplayMode(id)?.refreshRate == 60
-            && (independent(id, width: 1920) || (independent(id, width: 3840) && isG5Output(id)))
+        guard screen.backingScaleFactor == 1, let mode = CGDisplayCopyDisplayMode(id), mode.refreshRate == 60,
+            mode.ioFlags & UInt32(kDisplayModeInterlacedFlag | kDisplayModeStretchedFlag) == 0 else { return false }
+        return independent(id, width: 1920) || (independent(id, width: 3840) && isOutput(id, for: model))
     }
 
     static var candidate: Bool { externalScreen != nil }
 
     static func detect() -> SplitLink? {
-        guard let screen = externalScreen else { return nil }
+        guard let screen = externalScreen, let branch = SplitLink.branch() else { return nil }
         let id = screen.displayID
-        if let usbID = G5Dock.connectedID() {
-            guard g5Input(screen) else { return nil }
-            return .g5(G5Dock(usbID: usbID))
+        if let model = branch.model, managedInput(screen, for: model),
+            let usb = ViewXpandDock.connectedID(for: model) {
+            return .managed(ViewXpandDock(model: model, usbID: usb, branch: branch.id))
         }
-        guard !isG5Output(id), let branch = SplitLink.branchID(), let uuid = SplitLink.uuid(id),
+        guard !DockModel.allCases.contains(where: { isOutput(id, for: $0) }), let uuid = SplitLink.uuid(id),
             SplitLink.wideMode(id) != nil else { return nil }
-        return .span(display: id, uuid: uuid, branch: branch)
+        return .span(display: id, uuid: uuid, branch: branch.id)
     }
 
     private func waitFor(_ message: String, retries: Int = 50, until ready: () -> Bool) async throws {
@@ -199,8 +200,10 @@ final class G5Output {
     func connect() async throws {
         guard let screen = Self.externalScreen, link.connected else { throw G5Error("The display arrangement changed.") }
         switch link {
-        case .g5(let dock):
-            guard Self.g5Input(screen) else { throw G5Error("Choose 1920 × 1080 at 60 Hz in Displays.") }
+        case .managed(let dock):
+            guard Self.managedInput(screen, for: dock.model) else {
+                throw G5Error("Choose 1920 × 1080 at 60 Hz in Displays.")
+            }
             names = try await dock.activate()
         case .span(let id, _, _):
             guard id == screen.displayID, let active = CGDisplayCopyDisplayMode(id), let wide = SplitLink.wideMode(id)

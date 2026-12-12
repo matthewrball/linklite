@@ -12,7 +12,8 @@
   <br><br>
   <a href="#hp-usb-c-dock-g5-monitors-mirroring-on-mac">HP USB-C Dock G5 monitors mirroring on Mac?</a><br>
   Try two independent 1080p desktops over one USB-C cable. Experimental, source build only.<br>
-  <a href="#other-mst-docks-and-monitors-on-mac">Check other MST docks and monitor brands</a>
+  <a href="#dell-wd19-and-lenovo-thinkpad-40an-on-mac">Dell WD19 and Lenovo ThinkPad 40AN</a> ·
+  <a href="#other-mst-docks-and-monitors-on-mac">Other MST docks and monitors</a>
 </p>
 
 <p align="center">
@@ -58,6 +59,21 @@ If both external monitors show the same picture but **System Settings → Displa
 
 You may also see **G5 Output** in Displays. Leave it in place: LinkLite sends the two desktops side by side over that one wide signal, and the dock's ViewXpand mode sends a different half to each monitor. No firmware update, DisplayLink Manager or second Mac cable is needed.
 
+## Dell WD19 and Lenovo ThinkPad 40AN on Mac
+
+**Experimental, source build only.** If your two monitors mirror each other, LinkLite can now try to switch these docks to two desktops automatically. **Neither model has been tested with LinkLite on physical hardware.** The automatic path targets these specific Synaptics hubs, not every dock with a similar name.
+
+| Dock | Hub and board | Hub firmware |
+| --- | --- | --- |
+| Dell WD19 | VMM5331, 0103 | 05.06.03 or 05.03.10 |
+| Lenovo ThinkPad Thunderbolt 3 Dock Gen 2 (40AN) | VMM5322, 0253 | 05.07.01 |
+
+Follow the [G5 setup steps](#hp-usb-c-dock-g5-monitors-mirroring-on-mac) with your dock. Use two matching 1080p60 monitors on the dock's video ports. Keep the MacBook open as your main display, with one external 1920 × 1080 display at 60 Hz in macOS. Grant Screen Recording and reopen LinkLite. No separate dock utility is required.
+
+LinkLite checks the USB device, DisplayPort branch, firmware, board, two connected outputs (TX0 and TX2), active dimensions and the dock's preferred timing. The Mac must expose DisplayPort AUX control. LinkLite tries a temporary split setting and a wide timing on the Mac. If the dock doesn't report separate left and right halves, LinkLite attempts to restore the original output instead of starting two desktops. Turn off **Extend WD19 displays** or **Extend 40AN displays** to opt out for that model. Quit to restore the previous output.
+
+Independent [WD19](https://github.com/kksimp/wd19-split) and [40AN](https://github.com/TinkeringDao/auxpane) projects demonstrate the hardware split. LinkLite uses [DisplayPort AUX](https://github.com/fwupd/fwupd/blob/main/plugins/dell-dock/README.md) and a Mac timing override rather than a monitor replug or firmware event injection. Docks that need those extra steps may remain mirrored. [Report your setup](CONTRIBUTING.md#reporting-dock-compatibility) without serial numbers.
+
 ## Other MST docks and monitors on Mac
 
 **Different monitors on the G5?** The two monitors can be different makes or sizes. Both must report the same standard 1920 × 1080 progressive, 60 Hz preferred timing and distinct display information (EDIDs). Selecting 1080p on a 4K monitor isn't enough. The HP VH240a pair is the hardware-tested combination. Other pairs are experimental.
@@ -67,7 +83,7 @@ You may also see **G5 Output** in Displays. Leave it in place: LinkLite sends th
 1. Confirm the dock sends the left and right halves of the wide picture to different monitors. This is sometimes called *span* or *ViewXpand* mode.
 2. Open LinkLite and turn on **Use two desktops** under **Wide DisplayPort output**. LinkLite remembers this choice for that display. Turn it off to return to the original layout.
 
-If your dock only offers a mirrored 1920 × 1080 picture, this option won't unlock it. The [Dell WD19](https://github.com/kksimp/wd19-split) and [Lenovo ThinkPad 40AN](https://tinkeringdao.dev/log/stretch-the-mac-vmm5322-dpcd/) have independent reports of hardware splitting on specific firmware. **LinkLite hasn't been tested on those docks and doesn't switch them out of mirror mode.** It sends no vendor commands on this path.
+This manual option sends no vendor commands. It can't unlock a mirrored-only dock outside the automatic profiles above.
 
 [Report a working or unsupported setup](CONTRIBUTING.md#reporting-dock-compatibility) with the dock model, firmware, connected ports, monitor models and modes macOS offers. Don't include serial numbers.
 
@@ -78,7 +94,7 @@ If your dock only offers a mirrored 1920 × 1080 picture, this option won't unlo
 3. Open LinkLite and allow **Screen & System Audio Recording** when asked ([why?](#why-does-linklite-need-screen-recording)), then quit and reopen it from its menu-bar icon.
 4. Your monitors light up within a few seconds. Turn on **Open at Login** from the menu-bar icon (macOS 13 or later; on macOS 12, add LinkLite under System Preferences › Users & Groups › Login Items).
 
-Requires macOS 12.3 Monterey or later on Apple silicon. DisplayLink docks need a USB 3 (5 Gbps) connection. The experimental G5 setup above uses DisplayPort over USB-C instead.
+Requires macOS 12.3 Monterey or later on Apple silicon. DisplayLink docks need a USB 3 (5 Gbps) connection. The experimental split-display setups above use DisplayPort instead.
 
 ## Why LinkLite
 

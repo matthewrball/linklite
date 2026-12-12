@@ -4,10 +4,10 @@ import AppKit
 import CDLLite
 import IOKit
 
-// Only the G5 case has access to a vendor controller. Other hubs must offer the
-// combined timing themselves. A two-sink branch alone does not prove a split.
+// Only matched boards can select a temporary split. Other hubs must supply the
+// wide mode themselves and get explicit consent for this exact display UUID.
 enum SplitLink: Sendable {
-    case g5(G5Dock)
+    case managed(ViewXpandDock)
     case span(display: CGDirectDisplayID, uuid: String, branch: UInt64)
 
     var isSpan: Bool {
@@ -17,14 +17,14 @@ enum SplitLink: Sendable {
 
     var enableKey: String {
         switch self {
-        case .g5: return "DisableG5Extension"
+        case .managed(let dock): return "Disable\(dock.model.rawValue)Extension"
         case .span(_, let uuid, _): return "ExtendSpan.\(uuid)"
         }
     }
 
     var swapKey: String {
         switch self {
-        case .g5: return "SwapG5Outputs"
+        case .managed(let dock): return "Swap\(dock.model.rawValue)Outputs"
         case .span(_, let uuid, _): return "SwapSpan.\(uuid)"
         }
     }
@@ -40,9 +40,9 @@ enum SplitLink: Sendable {
 
     var connected: Bool {
         switch self {
-        case .g5(let dock): return dock.usbID == G5Dock.connectedID()
+        case .managed(let dock): return dock.connected
         case .span(let id, let uuid, let branch):
-            return CGDisplayIsOnline(id) != 0 && Self.uuid(id) == uuid && Self.branchID() == branch
+            return CGDisplayIsOnline(id) != 0 && Self.uuid(id) == uuid && Self.branch()?.id == branch
         }
     }
 
@@ -62,15 +62,19 @@ enum SplitLink: Sendable {
         return (CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode])?.first(where: wide)
     }
 
-    // Refuse ambiguous routes. Bind the standard SINK_COUNT read to this exact IORegistry service.
-    static func branchID() -> UInt64? {
-        guard LLDPReadAvailable(), let service = try? G5Dock.external("DCPDPDeviceProxy", matching: { props in
-            (props["BranchIEEEOUI"] as? Int ?? 0) != 0 && (props["BranchDeviceID"] as? String)?.isEmpty == false
+    // Refuse ambiguous routes before filtering by model. Both paths bind all reads to this service.
+    static func branch() -> (id: UInt64, model: DockModel?)? {
+        var model: DockModel?
+        guard LLDPReadAvailable(), let service = try? ViewXpandDock.external("DCPDPDeviceProxy", matching: { props in
+            guard let oui = props["BranchIEEEOUI"] as? Int, oui != 0,
+                let name = props["BranchDeviceID"] as? String, !name.isEmpty else { return false }
+            if oui == 0x24cc90 { model = DockModel.allCases.first { $0.branchName == name } }
+            return true
         }) else { return nil }
         defer { IOObjectRelease(service) }
         var id: UInt64 = 0
         guard IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS else { return nil }
-        return id
+        return (id, model)
     }
 
     static func twoSinks(_ value: UInt8) -> Bool {
@@ -80,7 +84,7 @@ enum SplitLink: Sendable {
 
     func hasPair() async throws -> Bool {
         switch self {
-        case .g5(let dock): return try await dock.hasPair()
+        case .managed(let dock): return try await dock.hasPair()
         case .span(_, _, let branch):
             return try await Task.detached(priority: .utility) {
                 guard LLDPReadAvailable(), let match = IORegistryEntryIDMatching(branch) else { return false }
@@ -98,7 +102,7 @@ enum SplitLink: Sendable {
 
     func verifySplit() async throws {
         switch self {
-        case .g5(let dock): try await dock.verifySplit()
+        case .managed(let dock): try await dock.verifySplit()
         case .span:
             guard try await hasPair(), connected else { throw G5Error("The two-monitor connection changed.") }
         }

@@ -36,7 +36,7 @@ final class PanelModel: ObservableObject {
     @Published var monitors: [Monitor] = []
     @Published var g5: G5State = .absent
     @Published var g5Enabled = false
-    @Published var isSpan = false
+    @Published var splitDock: DockModel?
     var toggleG5: () -> Void = {}
     var swapG5: () -> Void = {}
     var retryG5: () -> Void = {}
@@ -95,8 +95,9 @@ struct PanelView: View {
             }
             if model.g5 != .absent {
                 VStack(spacing: 0) {
-                    SettingRow(symbol: "display.2", title: model.isSpan ? "Use two desktops" : "Extend G5 displays", subtitle: nil,
-                               isOn: model.g5Enabled, action: model.toggleG5)
+                    SettingRow(symbol: "display.2",
+                               title: model.splitDock.map { "Extend \($0.rawValue) displays" } ?? "Use two desktops",
+                               subtitle: nil, isOn: model.g5Enabled, action: model.toggleG5)
                     if model.g5 == .live {
                         Button(action: model.swapG5) {
                             Label("Swap left and right", systemImage: "arrow.left.arrow.right")
@@ -283,7 +284,7 @@ private struct StatusCard: View {
         case .connected: "Connected"
         case .retrying: "Reconnecting"
         case .needsPermission: "Screen Recording needed"
-        case .g5: model.isSpan ? "Wide DisplayPort output" : "HP USB-C Dock G5"
+        case .g5: model.splitDock?.title ?? "Wide DisplayPort output"
         }
     }
 
@@ -303,7 +304,7 @@ private struct StatusCard: View {
             switch model.g5 {
             case .absent: return nil
             case .disabled:
-                return model.isSpan
+                return model.splitDock == nil
                     ? "Only turn this on if your dock sends a different half of 3840 × 1080 to each monitor."
                     : "Extended desktops are off."
             case .waiting: return "Waiting for both 1080p monitors."

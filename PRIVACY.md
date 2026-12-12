@@ -21,7 +21,7 @@ Many docks also contain an Ethernet adapter. LinkLite sends no traffic through i
 
 macOS has no public way for an app to provide a display, so LinkLite creates a virtual display for each monitor on the dock and reads its pixels back with ScreenCaptureKit, which macOS gates behind the Screen Recording permission. DisplayLink Manager works the same way.
 
-On the experimental HP USB-C Dock G5 setup, LinkLite reads the two monitors' display information to check compatibility. On other DisplayPort docks offering a wide mode, it checks the connected monitor count. Both paths combine LinkLite’s two virtual desktops locally into one DisplayPort signal for the dock to split. LinkLite doesn't capture the combined output or save frames to disk.
+For automatic split displays, LinkLite checks the dock model, firmware, connected ports and timing. On an HP USB-C Dock G5 it also reads both monitor descriptions. On a Dell WD19 or Lenovo 40AN it reads the display information the dock sends to the Mac. The manual wide-display option checks the connected monitor count. LinkLite combines the two virtual desktops locally into one DisplayPort signal for the dock to split. It doesn't capture the combined output or save frames to disk.
 
 LinkLite uses that permission only to capture the virtual displays it created for the dock. It asks macOS for the list of displays only to find its own, and never captures your built-in screen, other monitors, or individual windows. On DisplayLink hardware, captured pixels are compressed in memory and sent to the dock over USB. They are never written to disk or sent anywhere else.
 
@@ -29,7 +29,7 @@ LinkLite uses that permission only to capture the virtual displays it created fo
 
 LinkLite stores its settings in its preferences (`UserDefaults`, domain `com.ball.linklite`):
 
-- `DisableG5Extension` and `SwapG5Outputs`: whether you turned off G5 extension or swapped the left and right outputs.
+- `DisableG5Extension` and `SwapG5Outputs`, with separate `WD19` and `40AN` versions: whether you turned off extension or swapped the outputs for each dock model.
 - `ExtendSpan` and `SwapSpan`, keyed by the macOS display UUID: your opt-in and left/right choice for each other wide display.
 - `ConfiguredMonitors`: a list of monitor identities, each made of the monitor's vendor ID, product code, and serial number as reported in its EDID (or a hash of the serial text, for monitors that report their serial only as text). LinkLite applies its default "looks like" resolution to a monitor the first time it sees it and records the monitor here, so a resolution you choose later in System Settings is not overwritten.
 - `DisplayIdentityRecords`: for monitors whose EDIDs report the same identity, which dock socket owns that identity, which identities were seen twice, and the serial number derived for each socket. It holds only identity values and dock socket numbers: no monitor names, EDID contents or settings.

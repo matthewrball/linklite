@@ -9,40 +9,57 @@ struct G5Error: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-// HP USB-C G5, board 0353, VMM5323 05.05.005 only. This is SST + ViewXpand, not an MST driver.
-// Synaptics RC framing: fwupd/plugins/synaptics-mst. Display mode: kksimp/wd19-split,
-// TinkeringDao/auxpane. The addresses and timing checks here are specific to HP's firmware.
-final class G5Dock: @unchecked Sendable {
-    let usbID: UInt64
+// One SST stream, not an MST driver. Use the DP AUX channel on all three models. Keep the
+// Mac timing override local: no USB bus unlocks, firmware event injection or HPD writes.
+final class ViewXpandDock: @unchecked Sendable {
+    let model: DockModel
+    private let usbID: UInt64
+    private let branch: UInt64
     // Only this queue accesses the mutable state and the DCP services, including quit during a mode change.
     private let queue = DispatchQueue(label: "com.ball.linklite.g5")
     private var av: CFTypeRef?
-    private var selected = false
+    private var selected: SplitSelection?
     private var override: Data?
     private var closed = false
 
-    init(usbID: UInt64) { self.usbID = usbID }
+    init(model: DockModel, usbID: UInt64, branch: UInt64) {
+        self.model = model
+        self.usbID = usbID
+        self.branch = branch
+    }
 
-    // Require one physical G5, not merely an HP monitor or another Synaptics branch.
-    static func connectedID() -> UInt64? {
-        guard LLG5APIsAvailable(), let matching = IOServiceMatching("IOUSBHostDevice") as NSMutableDictionary? else {
-            return nil
+    var connected: Bool {
+        guard let current = SplitLink.branch(), current.id == branch, current.model == model else { return false }
+        // A second endpoint can enumerate later on the 40AN. Never rebind a live session.
+        guard let match = IORegistryEntryIDMatching(usbID) else { return false }
+        let usb = IOServiceGetMatchingService(kIOMainPortDefault, match)
+        guard usb != 0 else { return false }
+        IOObjectRelease(usb)
+        return true
+    }
+
+    // Bind to a single USB endpoint for the life of this session.
+    static func connectedID(for model: DockModel) -> UInt64? {
+        guard LLG5APIsAvailable() else { return nil }
+        for product in model.usbProducts {
+            guard let matching = IOServiceMatching("IOUSBHostDevice") as NSMutableDictionary? else { return nil }
+            matching[kIOPropertyMatchKey] = ["idVendor": model.usbVendor, "idProduct": product]
+            var iterator: io_iterator_t = 0
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else { return nil }
+            defer { IOObjectRelease(iterator) }
+            let first = IOIteratorNext(iterator)
+            guard first != 0 else { continue }
+            defer { IOObjectRelease(first) }
+            let other = IOIteratorNext(iterator)
+            if other != 0 {
+                IOObjectRelease(other)
+                return nil
+            }
+            var identifier: UInt64 = 0
+            guard IORegistryEntryGetRegistryEntryID(first, &identifier) == KERN_SUCCESS else { return nil }
+            return identifier
         }
-        matching[kIOPropertyMatchKey] = ["idVendor": 0x03f0, "idProduct": 0x036b]
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else { return nil }
-        defer { IOObjectRelease(iterator) }
-        let first = IOIteratorNext(iterator)
-        guard first != 0 else { return nil }
-        defer { IOObjectRelease(first) }
-        let other = IOIteratorNext(iterator)
-        if other != 0 {
-            IOObjectRelease(other)
-            return nil
-        }
-        var identifier: UInt64 = 0
-        guard IORegistryEntryGetRegistryEntryID(first, &identifier) == KERN_SUCCESS else { return nil }
-        return identifier
+        return nil
     }
 
     private func perform<T: Sendable>(_ operation: @Sendable @escaping () throws -> T) async throws -> T {
@@ -75,7 +92,7 @@ final class G5Dock: @unchecked Sendable {
             }
             found = service
         }
-        guard found != 0 else { throw G5Error("Cannot find the G5's external \(name).") }
+        guard found != 0 else { throw G5Error("Cannot find the dock’s external \(name).") }
         return found
     }
 
@@ -117,21 +134,24 @@ final class G5Dock: @unchecked Sendable {
         return "1080p display"
     }
 
-    // Host-only override. A monitor's physical size is not a timing; the G5 is the wide display.
-    static func carrier(_ original: Data) throws -> Data {
+    // Host-only override. The dock, not either downstream panel, receives the wide signal.
+    static func carrier(_ original: Data, model: DockModel) throws -> Data {
         guard is1080p(original.prefix(128)), original.count == 128 * (1 + Int(original[126])) else {
             throw G5Error("Use monitors with a preferred resolution of 1920 × 1080 at 60 Hz.")
         }
         var timing = original
-        // Dedicated HP dock identity, independent of the downstream manufacturer.
-        timing.replaceSubrange(8..<12, with: [0x22, 0x0e, 0x53, 0x53])
+        timing.replaceSubrange(8..<12, with: [
+            UInt8(model.outputVendor >> 8), UInt8(model.outputVendor & 255),
+            UInt8(model.outputProduct & 255), UInt8(model.outputProduct >> 8),
+        ])
         timing[21] = 106
         // 3840 active + 280 blanking, 1125 lines, 60 Hz = 278.10 MHz.
         timing.replaceSubrange(54..<72, with: [
             0xa2, 0x6c, 0, 0x18, 0xf1, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0, 30, 40, 0x41, 0, 0, 0x1e,
         ])
         timing.replaceSubrange(72..<90, with: [0, 0, 0, 253, 0, 50, 60, 30, 80, 28, 0, 10, 32, 32, 32, 32, 32, 32])
-        timing.replaceSubrange(90..<108, with: [0, 0, 0, 252, 0] + Array("G5 Output\n   ".utf8))
+        let name = "\(model.rawValue) Output\n".padding(toLength: 13, withPad: " ", startingAt: 0)
+        timing.replaceSubrange(90..<108, with: [0, 0, 0, 252, 0] + name.utf8)
         if original.count == 256 {
             guard original[128...].reduce(0, &+) == 0, original[128] == 2, original[129] == 3,
                 (4...127).contains(original[130])
@@ -164,16 +184,9 @@ final class G5Dock: @unchecked Sendable {
         first == native.prefix(128) && is1080p(first) && is1080p(second) && first != second
     }
 
-    static func splitConfirmed(_ state: [UInt8]) -> Bool {
-        // Two sinks, 3840 in, 1920 per output, offsets 0 and 1920, split on, 1080 lines.
-        state.count == 18 && state[0..<6].elementsEqual([2, 0x62, 15, 0, 7, 128])
-            && state[8..<14].elementsEqual([0, 0, 7, 128, 0, 1]) && state[15..<17].elementsEqual([4, 56])
-    }
-
-    // The second panel can disappear without macOS ever receiving a display change. Only read
-    // the DP sink count here. A steady-state check must not open a remote-control session.
+    // A steady-state check must not open a remote-control session.
     func hasPair() async throws -> Bool {
-        try await perform { try self.controller().read(0x200, 1) == [2] }
+        try await perform { try self.controller().hasPair() }
     }
 
     func activate() async throws -> [String] {
@@ -187,51 +200,50 @@ final class G5Dock: @unchecked Sendable {
         var timing = Data()
         var names: [String] = []
         try withController { hub in
-            guard try hub.read(0x200, 1) == [2] else { throw G5Error("Both G5 monitors must be on.") }
-            // Read the physical timing too: a previous interrupted session may have left our override.
+            guard try hub.hasPair() else { throw G5Error("Both monitors must be on.") }
             guard current.count == 128 || current.count == 256 else { throw G5Error("Unsupported display data length.") }
             let native = Data(try hub.status(0x1600, current.count))
-            timing = try Self.carrier(native)
-            let first = Data(try hub.status(0x0bf2 + 0x14, 128))
-            let second = Data(try hub.status(0x0ee4 + 0x14, 128))
-            guard Self.compatiblePair(native: native, first: first, second: second) else {
-                throw G5Error("Connect two distinct monitors that both prefer 1920 × 1080 at 60 Hz.")
+            timing = try Self.carrier(native, model: model)
+            if model == .hpG5 {
+                // Only this board has verified per-port EDID locations.
+                let first = Data(try hub.status(0x0bf2 + 0x14, 128))
+                let second = Data(try hub.status(0x0ee4 + 0x14, 128))
+                guard Self.compatiblePair(native: native, first: first, second: second) else {
+                    throw G5Error("Connect two distinct monitors that both prefer 1920 × 1080 at 60 Hz.")
+                }
+                names = [Self.panelName(first), Self.panelName(second)]
+            } else {
+                names = ["1080p display", "1080p display"]
             }
-            names = [Self.panelName(first), Self.panelName(second)]
-            let mode = try hub.status(0x1740, 4)
-            if current == timing, mode == [2, 0, 0, 0] {
-                selected = true
+            let selection = try SplitSelection(model: model, bytes: hub.status(0x1740, 4))
+            let ports = try hub.status(0x1820, 18)
+            if current == timing, !selection.needsChange, model.splitConfirmed(ports) {
                 override = timing
                 return
             }
-            guard current == native, try hub.status(0x1820, 6) == [2, 0x62, 7, 128, 7, 128],
-                mode == [3, 0, 0, 0] || mode == [2, 0, 0, 0]
-            else {
-                throw G5Error("The G5 timing or display setting changed.")
-            }
-            // A powered dock can retain mode 2 across a Mac disconnect. Only undo a change we made.
-            if mode[0] == 3 {
-                selected = true
-                try hub.setSplit(true)
+            guard current == native, model.mirrorReady(ports), connected, try edid() == current, try hub.hasPair()
+            else { throw G5Error("Check that both dock monitors are using 1920 × 1080 at 60 Hz.") }
+            if selection.needsChange {
+                try hub.setSplit(selection, restoring: false) { selected = selection }
             }
         }
         if override != nil { return names }
-        guard Self.connectedID() == usbID, try edid() == current, let av,
-            IOAVServiceSetVirtualEDIDMode(av, 1, timing as CFData) == 0
-        else {
-            throw G5Error("macOS rejected the temporary G5 timing.")
-        }
+        guard connected, try edid() == current, let av else { throw G5Error("The display connection changed.") }
+        // Record ownership before the call: a failed reply need not mean the timing was unchanged.
         override = timing
+        guard IOAVServiceSetVirtualEDIDMode(av, 1, timing as CFData) == 0 else {
+            throw G5Error("macOS rejected the temporary \(model.rawValue) timing.")
+        }
         return names
     }
 
     func verifySplit() async throws {
         try await perform {
-            guard try self.edid() == self.override else { throw G5Error("The G5 timing is no longer active.") }
+            guard try self.edid() == self.override else { throw G5Error("The wide timing is no longer active.") }
             try self.withController { hub in
-                guard try Self.splitConfirmed(hub.status(0x1820, 18)) else {
-                    throw G5Error("The G5 did not confirm two distinct 1920 × 1080 outputs.")
-                }
+                let mode = try SplitSelection(model: self.model, bytes: hub.status(0x1740, 4))
+                guard !mode.needsChange, try hub.hasPair(), try self.model.splitConfirmed(hub.status(0x1820, 18))
+                else { throw G5Error("The \(self.model.rawValue) didn’t confirm two separate 1080p outputs.") }
             }
         }
     }
@@ -252,44 +264,45 @@ final class G5Dock: @unchecked Sendable {
     }
 
     private func restoreTiming() throws {
-        guard selected || override != nil, Self.connectedID() == usbID else { return }
+        guard selected != nil || override != nil, connected else { return }
         if let override, let av {
             if try edid() == override {
                 guard IOAVServiceSetVirtualEDIDMode(av, 0, nil) == 0 else {
-                    throw G5Error("Can't restore the previous G5 timing.")
+                    throw G5Error("Can’t restore the original display timing.")
                 }
-                if selected { Thread.sleep(forTimeInterval: 1.2) }
+                if selected != nil { Thread.sleep(forTimeInterval: 1.2) }
             }
             self.override = nil
         }
-        if selected, Self.connectedID() == usbID {
-            try withController { try $0.setSplit(false) }
+        if let selected {
+            try withController { try $0.setSplit(selected, restoring: true) }
         }
-        selected = false
+        selected = nil
         av = nil
     }
 
     private func controller() throws -> Controller {
-        guard Self.connectedID() == usbID else { throw G5Error("The HP USB-C Dock G5 disconnected.") }
-        let service = try Self.external("DCPDPDeviceProxy") {
-            $0["BranchDeviceID"] as? String == "SYNAS#" && $0["BranchIEEEOUI"] as? Int == 0x24cc90
+        guard connected, let match = IORegistryEntryIDMatching(branch) else {
+            throw G5Error("The \(model.rawValue) disconnected.")
         }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, match)
+        guard service != 0 else { throw G5Error("The DisplayPort connection changed.") }
         defer { IOObjectRelease(service) }
         guard let device = IODPDeviceCreateWithService(nil, service) else { throw G5Error("Cannot open DisplayPort.") }
         let hub = Controller(device: device)
-        guard try hub.read(0x500, 13) == [0x90, 0xcc, 0x24, 0x53, 0x59, 0x4e, 0x41, 0x53, 0x23, 0x10, 5, 5, 5]
-        else { throw G5Error("Unsupported G5 firmware. This feature requires VMM5323 05.05.005.") }
+        guard try model.acceptsBranch(hub.read(0x500, 13)) else {
+            throw G5Error("This \(model.rawValue) hub or firmware isn’t supported.")
+        }
         return hub
     }
 
     private func withController(_ action: (Controller) throws -> Void) throws {
         let hub = try controller()
-        guard try hub.read(0x4b1, 1) == [0] else { throw G5Error("The G5 controller is busy.") }
+        guard try hub.read(0x4b1, 1) == [0] else { throw G5Error("The dock controller is busy.") }
         try hub.open()
         do {
-            guard try hub.status(0x1700, 16) == [0x20, 0, 0x87, 0x83, 0, 0, 0, 0, 0x21, 0x10, 0, 0, 0, 0, 3, 0x53]
-            else {
-                throw G5Error("Not the supported HP G5 board.")
+            guard try model.acceptsBoard(hub.status(0x1700, 16)) else {
+                throw G5Error("This \(model.rawValue) board isn’t supported.")
             }
             try action(hub)
         } catch {
@@ -309,6 +322,8 @@ final class G5Dock: @unchecked Sendable {
             return bytes
         }
 
+        func hasPair() throws -> Bool { try SplitLink.twoSinks(read(0x200, 1)[0]) }
+
         private func send(_ address: UInt32, _ bytes: [UInt8]) throws {
             guard IODPDeviceWriteDPCD(device, address, bytes, UInt32(bytes.count)) == 0 else {
                 throw G5Error("DisplayPort control failed.")
@@ -316,18 +331,18 @@ final class G5Dock: @unchecked Sendable {
         }
 
         private func command(_ code: UInt8) throws {
-            guard try read(0x4b2, 1)[0] & 128 == 0 else { throw G5Error("The G5 controller is busy.") }
+            guard try read(0x4b2, 1)[0] & 128 == 0 else { throw G5Error("The dock controller is busy.") }
             try send(0x4b2, [128 | code])
             let deadline = DispatchTime.now() + .seconds(3)
             repeat {
                 let response = try read(0x4b2, 2)
                 if response[0] & 128 == 0 {
-                    guard response[1] == 0 else { throw G5Error("G5 command \(code) returned \(response[1]).") }
+                    guard response[1] == 0 else { throw G5Error("Dock command \(code) returned \(response[1]).") }
                     return
                 }
                 Thread.sleep(forTimeInterval: 0.005)
             } while DispatchTime.now() < deadline
-            throw G5Error("The G5 controller timed out.")
+            throw G5Error("The dock controller timed out.")
         }
 
         func open() throws {
@@ -353,16 +368,16 @@ final class G5Dock: @unchecked Sendable {
         }
 
         // No arbitrary memory writes: only the one volatile ViewXpand selector, never flash or HPD events.
-        func setSplit(_ on: Bool) throws {
-            let value: UInt8 = on ? 2 : 3
-            let current = try status(0x1740, 4)
-            if current == [value, 0, 0, 0] { return }
-            guard current == [on ? 3 : 2, 0, 0, 0] else { throw G5Error("Unexpected G5 display setting.") }
+        func setSplit(_ selection: SplitSelection, restoring: Bool, willWrite: () -> Void = {}) throws {
+            guard let value = try selection.change(from: status(0x1740, 4), restoring: restoring) else { return }
             try send(0x4c0, [value])
             try send(0x4bc, [0x40, 0x17, 0, 0])
             try send(0x4b8, [1, 0, 0, 0])
+            willWrite()
             try command(0x21)
-            guard try status(0x1740, 4) == [value, 0, 0, 0] else { throw G5Error("G5 mode didn't change.") }
+            guard try status(0x1740, 4) == (restoring ? selection.original : selection.active) else {
+                throw G5Error("The dock didn’t confirm its new display setting.")
+            }
         }
     }
 }

@@ -135,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let showG5 = !host.screenRecordingDenied && host.engineState != DLL_STATE_ENGAGED && host.heads.isEmpty
         model.g5 = showG5 ? g5.state : .absent
         model.g5Enabled = g5.enabled
-        model.isSpan = g5.isSpan
+        model.splitDock = g5.dockModel
         if host.screenRecordingDenied {
             model.status = .needsPermission
         } else if model.g5 != .absent {

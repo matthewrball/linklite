@@ -17,11 +17,14 @@ struct G5Activity {
     var locked = false
     var suspended: Bool { asleep || locked }
 
-    enum Action: Equatable { case wait, keep, connect, resume }
+    enum Action: Equatable { case release(G5State), keep, connect, resume }
 
-    func action(state: G5State, both: Bool, retry: Bool) -> Action {
+    func action(state: G5State, both: Bool, retry: Bool, enabled: Bool) -> Action {
         if suspended { return .keep }
-        if !both { return .wait }
+        // Hide an unapproved single-screen span, but keep polling an enabled pair: a second
+        // monitor can disappear and return without a Mac display-change notification.
+        if !enabled { return .release(both ? .disabled : .absent) }
+        if !both { return .release(.waiting) }
         switch state {
         case .live, .connecting: return .keep
         case .paused: return .resume
@@ -31,11 +34,14 @@ struct G5Activity {
     }
 }
 
-/// Split displays have no USB display heads. Only the matched G5 can use dock control.
+/// Split displays have no USB display heads. Only a matched ViewXpand dock can use dock control.
 /// Exactly one operation owns the physical link, from the first probe through rollback.
 @MainActor
 final class G5Controller {
-    var isSpan: Bool { link?.isSpan == true }
+    var dockModel: DockModel? {
+        if case .managed(let dock) = link { return dock.model }
+        return nil
+    }
 
     func monitorName(at index: Int) -> String {
         output?.names[swapped ? 1 - index : index] ?? "1080p display"
@@ -60,7 +66,7 @@ final class G5Controller {
     private var retryRequested = false
     private var recheck = false
     private var probeFailed = false
-    private var retryDiscovery = false
+    private var discoveryRetries = 0
     private(set) var enabled = false
     private var swapped = false
 
@@ -135,7 +141,7 @@ final class G5Controller {
             state = .absent
             return
         }
-        retryDiscovery = true
+        discoveryRetries = 2
         schedule(.milliseconds(350))
     }
 
@@ -156,7 +162,7 @@ final class G5Controller {
                     recheck = false
                     refresh()
                 } else if pendingRestore == nil && link != nil && enabled && !displayLinkBusy {
-                    // A panel plugged into a running G5 need not cause a Mac hotplug event.
+                    // Poll while connected, including when one monitor is missing.
                     schedule(.seconds(4))
                 }
             }
@@ -179,9 +185,10 @@ final class G5Controller {
         }
         if link == nil {
             guard let detected = G5Output.detect() else {
-                // The display can appear before its USB hub. Do not keep polling unrelated monitors.
-                if retryDiscovery {
-                    retryDiscovery = false
+                // USB endpoints can appear several seconds after video, especially on Thunderbolt.
+                // Retry discovery, never a failed mode change.
+                if discoveryRetries > 0 {
+                    discoveryRetries -= 1
                     schedule(.seconds(4))
                 }
                 return
@@ -220,7 +227,7 @@ final class G5Controller {
             probeFailed = false
         } catch {
             // Allow one failed AUX read during training, not an unbounded retry of mode changes.
-            if link.isSpan && output == nil && probeFailed {
+            if link.isSpan && !enabled && output == nil && probeFailed {
                 await release(.absent)
                 return
             }
@@ -230,23 +237,12 @@ final class G5Controller {
             return
         }
         try Task.checkCancellation()
-        if link.isSpan {
-            // Never offer an ordinary ultrawide as a dock, or infer user consent from its resolution.
-            guard both else {
-                await release(.absent)
-                return
-            }
-            guard enabled else {
-                await release(.disabled)
-                return
-            }
-        }
-        let action = activity.action(state: state, both: both, retry: retryRequested)
+        let action = activity.action(state: state, both: both, retry: retryRequested, enabled: enabled)
         retryRequested = false
         switch action {
         case .keep: return
-        case .wait:
-            await release(.waiting)
+        case .release(let target):
+            await release(target)
             return
         case .resume:
             guard let output else { throw G5Error("The two desktops are no longer available.") }
@@ -279,7 +275,7 @@ final class G5Controller {
         }
         output.stop()
         await restore(to: next) {
-            if case .g5(let dock) = link { try await dock.restore() }
+            if case .managed(let dock) = link { try await dock.restore() }
             if link.connected { try output.restorePosition() }
         }
     }
@@ -318,7 +314,7 @@ final class G5Controller {
         operation?.cancel()
         output?.stop()
         do {
-            if case .g5(let dock) = link { try dock.restoreAtQuit() }
+            if case .managed(let dock) = link { try dock.restoreAtQuit() }
             if link?.connected == true { try output?.restorePosition() }
         } catch {
             log.error("G5 quit: \(error.localizedDescription, privacy: .public)")
