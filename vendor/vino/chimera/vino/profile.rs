@@ -568,6 +568,11 @@ impl Allocation {
 }
 
 impl DockProfile {
+    /// Whether this is a DisplayLink Firefly, which takes memory-mapped strip lists.
+    pub fn is_firefly(&self) -> bool {
+        self.name.starts_with("Firefly")
+    }
+
     /// This dock's codec geometry, for the codec calls made before a DRM device exists.
     ///
     /// The steady-state path reads `VinoDrmData::geometry()` instead; both describe the same
@@ -585,7 +590,7 @@ impl DockProfile {
         // A Firefly reads its AC escapes wide and every other code narrow, as DLM's stream
         // configuration states (measured: DLM frames decode 99.6% clean this way, 97.7% all-narrow).
         .with_ac_coding(
-            if self.name.starts_with("Firefly") {
+            if self.is_firefly() {
                 video_arm::CodeTables::Wide
             } else {
                 self.protocol.code_tables

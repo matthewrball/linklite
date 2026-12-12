@@ -82,6 +82,9 @@ pub struct ControlSession {
     /// What this dock is, out of the driver's own profile table: strip size, record framing,
     /// delivery counts, endpoints and every other per-dock fact this session reads.
     profile: DockProfile,
+    /// Mirror the surface left to right. A prompter is read through beam-splitter glass, which
+    /// mirrors it, so a Firefly gets it pre-mirrored; `LINKLITE_FIREFLY_MIRROR=0` shows it as is.
+    firefly_mirror: bool,
     keys: SessionKeys,
     wire_seq: u32,
     inner_counter: u16,
@@ -162,7 +165,7 @@ impl ControlSession {
         } else {
             profile
         };
-        device_open_preamble(&dock, profile.name().starts_with("Firefly"))?;
+        device_open_preamble(&dock, profile.is_firefly())?;
         session_init(&dock)?;
         let mut keys = authenticate(&dock)?;
         let (wire_seq, inner_counter, video_keys, acknowledgements) =
@@ -172,6 +175,8 @@ impl ControlSession {
         }
         Ok(Self {
             dock,
+            firefly_mirror: profile.is_firefly()
+                && std::env::var("LINKLITE_FIREFLY_MIRROR").map_or(true, |v| v != "0"),
             profile,
             keys,
             wire_seq,
@@ -638,8 +643,11 @@ impl ControlSession {
         // Firefly gets the surface pre-mirrored (`LINKLITE_FIREFLY_MIRROR=0` to show it as is).
         let mirrored;
         let mirrored_dirty: Vec<(usize, usize, usize, usize)>;
-        let (rgb, dirty) = if self.firefly_mirror() && width > 0 && height > 0 {
+        let (rgb, dirty) = if self.firefly_mirror && width > 0 && height > 0 {
             let bpp = rgb.len() / (width * height);
+            if bpp == 0 || rgb.len() != width * height * bpp {
+                return Err(format!("{} bytes is not a {width}x{height} surface", rgb.len()));
+            }
             let row = width * bpp;
             let mut out = vec![0u8; rgb.len()];
             for (src, dst) in rgb.chunks_exact(row).zip(out.chunks_exact_mut(row)) {
@@ -963,17 +971,9 @@ impl ControlSession {
         wait_until(anchor, Duration::from_millis(offset_ms));
     }
 
-    /// Whether to mirror the surface left to right. A prompter is read through beam-splitter
-    /// glass, which mirrors it, so a Firefly gets the surface pre-mirrored;
-    /// `LINKLITE_FIREFLY_MIRROR=0` shows it as is.
-    fn firefly_mirror(&self) -> bool {
-        self.firefly_native()
-            && std::env::var("LINKLITE_FIREFLY_MIRROR").map_or(true, |v| v != "0")
-    }
-
     /// Whether this session drives a Firefly with its native memory-mapped framing.
     fn firefly_native(&self) -> bool {
-        self.profile.name().starts_with("Firefly")
+        self.profile.is_firefly()
     }
 
     /// Seal `body` as a type-4 record on the video stream sub, advancing the stream's block
@@ -1364,7 +1364,7 @@ fn configure_control(
     // the reply to `0x15/0x0b`, before the connector-selecting records -- doing it after
     // finalisation instead moves the same requests tens of messages later and the dock never
     // starts its pipes.
-    if profile.commits_video_before_connector_records() && !profile.name().starts_with("Firefly") {
+    if profile.commits_video_before_connector_records() && !profile.is_firefly() {
         commit_video_engine(dock)?;
     }
 
@@ -1400,7 +1400,7 @@ fn configure_control(
         });
     // Firefly finalises differently (DLM 6.3 against a Prompter XL): 21 indexed 0x18/0x48 records,
     // then 0x16/0x57, 0x15/0x07 and a bare 0x14/0x00.
-    let firefly_finalize: Vec<(u16, u16, Vec<u8>)> = if profile.name().starts_with("Firefly")
+    let firefly_finalize: Vec<(u16, u16, Vec<u8>)> = if profile.is_firefly()
         && authenticated[0]
     {
         let mut records: Vec<(u16, u16, Vec<u8>)> =
@@ -1446,7 +1446,7 @@ fn configure_control(
         wire_seq += 2;
     }
 
-    let firefly = profile.name().starts_with("Firefly");
+    let firefly = profile.is_firefly();
     if !firefly && !profile.commits_video_before_connector_records() {
         dock.vendor_out(0x24, 0, 0, &[])
             .map_err(|e| format!("commit encrypted session: {e}"))?;
@@ -1557,7 +1557,7 @@ fn configure_head(
         // Firefly (measured against DLM 6.3 on a Prompter XL): no per-head 0x14/0x30, whose counter
         // slot goes unused, and the strm2 message is preceded by a clear type-2 record that opens
         // the video channel the way `04 00 06 00` opens the control channel.
-        let firefly = profile.name().starts_with("Firefly");
+        let firefly = profile.is_firefly();
         if firefly && index == 7 {
             *inner_counter = inner_counter.wrapping_add(1);
             continue;

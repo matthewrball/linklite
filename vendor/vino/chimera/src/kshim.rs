@@ -543,3 +543,29 @@ impl Delta {
         self.0.as_nanos() as i64
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::bindings::{drm_display_mode, drm_mode_vrefresh};
+
+    /// Rounding to nearest must leave every timing the existing docks use at the rate it had
+    /// when this rounded up; only the Prompter XL's 60.01 Hz panel (61 before) moves.
+    #[test]
+    fn vrefresh_rounding_keeps_existing_dock_rates() {
+        let cases = [
+            (74_250, 1650, 750, 60),
+            (148_500, 2200, 1125, 60),
+            (148_352, 2200, 1125, 60),
+            (297_000, 2200, 1125, 120),
+            (241_500, 2720, 1481, 60),
+            (497_750, 2720, 1525, 120),
+            (533_120, 4000, 2222, 60),
+            (152_600, 2192, 1160, 60),
+        ];
+        for (clock, htotal, vtotal, hz) in cases {
+            let mode = drm_display_mode { clock, htotal, vtotal, ..Default::default() };
+            // SAFETY: `mode` is a live local.
+            assert_eq!(unsafe { drm_mode_vrefresh(&mode) }, hz, "{clock} {htotal}x{vtotal}");
+        }
+    }
+}
