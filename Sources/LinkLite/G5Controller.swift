@@ -283,7 +283,7 @@ final class G5Controller {
     func restore(to target: G5State, using apply: @escaping @MainActor () async throws -> Void) async {
         pendingRestore = (target, apply)
         await retryRestore()
-        // One automatic retry for a transient error. After that wait for Retry, wake, or a screen change.
+        // One immediate retry for a transient error. Ambiguous routes also get a passive recheck.
         if pendingRestore != nil { recheck = true }
     }
 
@@ -293,8 +293,15 @@ final class G5Controller {
             try await pendingRestore.apply()
         } catch {
             // Keep the original dock and position available to both Retry and synchronous quit.
-            log.error("G5 rollback: \(error.localizedDescription, privacy: .public)")
-            state = .failed("Couldn’t restore the original display. \(error.localizedDescription)")
+            if error is ViewXpandDock.AmbiguousRoute {
+                // Removing the other branch need not generate a Mac screen change. Only poll
+                // registry identity until the original route is unique; don't retry dock writes.
+                state = .failed(error.localizedDescription)
+                if !quitting && !activity.suspended { schedule(.seconds(4)) }
+            } else {
+                log.error("G5 rollback: \(error.localizedDescription, privacy: .public)")
+                state = .failed("Couldn’t restore the original display. \(error.localizedDescription)")
+            }
             return
         }
         self.pendingRestore = nil

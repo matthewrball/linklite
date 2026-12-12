@@ -28,13 +28,32 @@ final class ViewXpandDock: @unchecked Sendable {
         self.branch = branch
     }
 
+    private static func present(_ id: UInt64) -> Bool {
+        guard let match = IORegistryEntryIDMatching(id) else { return false }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, match)
+        guard service != 0 else { return false }
+        IOObjectRelease(service)
+        return true
+    }
+
+    private func matches(_ route: (id: UInt64, model: DockModel?)?) -> Bool {
+        route?.id == branch && route?.model == model
+    }
+
     var connected: Bool {
-        guard let current = SplitLink.branch(), current.id == branch, current.model == model else { return false }
         // A second endpoint can enumerate later on the 40AN. Never rebind a live session.
-        guard let match = IORegistryEntryIDMatching(usbID) else { return false }
-        let usb = IOServiceGetMatchingService(kIOMainPortDefault, match)
-        guard usb != 0 else { return false }
-        IOObjectRelease(usb)
+        matches(SplitLink.branch()) && Self.present(usbID)
+    }
+
+    struct AmbiguousRoute: LocalizedError {
+        var errorDescription: String? { "Waiting for the original dock to be the only DisplayPort connection." }
+    }
+
+    // A failed unique-branch lookup does not mean our dock left. Forget ownership only
+    // when its pinned USB endpoint or DP service is actually gone.
+    func canRestore(route: (id: UInt64, model: DockModel?)?, present: (UInt64) -> Bool) throws -> Bool {
+        guard present(usbID), present(branch) else { return false }
+        guard matches(route) else { throw AmbiguousRoute() }
         return true
     }
 
@@ -264,7 +283,8 @@ final class ViewXpandDock: @unchecked Sendable {
     }
 
     private func restoreTiming() throws {
-        guard selected != nil || override != nil, connected else { return }
+        guard selected != nil || override != nil,
+            try canRestore(route: SplitLink.branch(), present: Self.present) else { return }
         if let override, let av {
             if try edid() == override {
                 guard IOAVServiceSetVirtualEDIDMode(av, 0, nil) == 0 else {

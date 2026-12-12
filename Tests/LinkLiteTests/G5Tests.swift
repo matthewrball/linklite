@@ -279,6 +279,34 @@ final class G5Tests: XCTestCase {
     }
 
     @MainActor
+    func testSecondBranchDefersOriginalCleanupUntilItLeaves() async {
+        let controller = G5Controller()
+        defer { controller.stop() }
+        let dock = ViewXpandDock(model: .wd19, usbID: 17, branch: 23)
+        let routes: [(id: UInt64, model: DockModel?)?] = [nil, (31, .wd19), (23, .wd19)]
+        var checks = routes.makeIterator()
+        var restorations = 0
+        await controller.restore(to: .absent) {
+            guard let route = checks.next() else { return XCTFail("Retried a completed restore") }
+            if try dock.canRestore(route: route, present: [17, 23].contains) { restorations += 1 }
+        }
+        guard case .failed = controller.state else { return XCTFail("An ambiguous route dropped pending cleanup") }
+        await controller.retryRestore()
+        XCTAssertEqual(restorations, 0, "A second dock of the same model must not inherit the change")
+        await controller.retryRestore()
+        XCTAssertEqual(controller.state, .absent)
+        await controller.retryRestore()
+        XCTAssertEqual(restorations, 1)
+    }
+
+    func testLostRegistryEndpointDoesNotBlockAReplacementOrRestoreToIt() throws {
+        let dock = ViewXpandDock(model: .thinkPad, usbID: 17, branch: 23)
+        XCTAssertFalse(try dock.canRestore(route: (31, .thinkPad), present: [17, 31].contains))
+        XCTAssertFalse(try dock.canRestore(route: (23, .thinkPad), present: [18, 23].contains))
+        XCTAssertThrowsError(try dock.canRestore(route: (23, .wd19), present: [17, 23].contains))
+    }
+
+    @MainActor
     func testTransientRestoreErrorKeepsOriginalCleanupUntilItSucceeds() async {
         let controller = G5Controller()
         var attempts = 0
