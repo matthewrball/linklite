@@ -6,7 +6,7 @@ compatibility_flags = ["global_fetch_strictly_public"]
 [[d1_databases]]
 binding = "SIGNUPS"
 database_name = "linklite-signups"
-database_id = "c64c3db4-e5c3-4ddb-b0e4-0c1ef36f7a24"
+database_id = "9ef33826-3e9b-446d-acd6-a622a7f7c44a"
 
 [vars]
 TURNSTILE_SITE_KEY = "0x4AAAAAAGBjezwN7cPwGGJf"
