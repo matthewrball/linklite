@@ -288,7 +288,7 @@ final class G5Tests: XCTestCase {
         var restorations = 0
         await controller.restore(to: .absent) {
             guard let route = checks.next() else { return XCTFail("Retried a completed restore") }
-            if try dock.canRestore(route: route, present: [17, 23].contains) { restorations += 1 }
+            if try dock.canRestore(route: route, present: { $0 == 17 || $0 == 23 }) { restorations += 1 }
         }
         guard case .failed = controller.state else { return XCTFail("An ambiguous route dropped pending cleanup") }
         await controller.retryRestore()
@@ -301,9 +301,9 @@ final class G5Tests: XCTestCase {
 
     func testLostRegistryEndpointDoesNotBlockAReplacementOrRestoreToIt() throws {
         let dock = ViewXpandDock(model: .thinkPad, usbID: 17, branch: 23)
-        XCTAssertFalse(try dock.canRestore(route: (31, .thinkPad), present: [17, 31].contains))
-        XCTAssertFalse(try dock.canRestore(route: (23, .thinkPad), present: [18, 23].contains))
-        XCTAssertThrowsError(try dock.canRestore(route: (23, .wd19), present: [17, 23].contains))
+        XCTAssertFalse(try dock.canRestore(route: (31, .thinkPad), present: { $0 == 17 || $0 == 31 }))
+        XCTAssertFalse(try dock.canRestore(route: (23, .thinkPad), present: { $0 == 18 || $0 == 23 }))
+        XCTAssertThrowsError(try dock.canRestore(route: (23, .wd19), present: { $0 == 17 || $0 == 23 }))
     }
 
     @MainActor
