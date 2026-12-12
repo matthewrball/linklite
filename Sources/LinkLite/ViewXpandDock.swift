@@ -20,6 +20,7 @@ final class ViewXpandDock: @unchecked Sendable {
     private var av: CFTypeRef?
     private var selected: SplitSelection?
     private var override: Data?
+    private var session = ControlSession()
     private var closed = false
 
     init(model: DockModel, usbID: UInt64, branch: UInt64) {
@@ -283,8 +284,14 @@ final class ViewXpandDock: @unchecked Sendable {
     }
 
     private func restoreTiming() throws {
-        guard selected != nil || override != nil,
+        guard selected != nil || override != nil || session.needsClose,
             try canRestore(route: SplitLink.branch(), present: Self.present) else { return }
+        try session.finish {
+            let hub = try controller()
+            // A lost close reply can mean the original command already succeeded.
+            try hub.requireIdle()
+            if try hub.read(0x4b1, 1) != [0] { try hub.close() }
+        }
         if let override, let av {
             if try edid() == override {
                 guard IOAVServiceSetVirtualEDIDMode(av, 0, nil) == 0 else {
@@ -316,20 +323,37 @@ final class ViewXpandDock: @unchecked Sendable {
         return hub
     }
 
+    // The dock can accept Open even if reading the response fails. Record the obligation
+    // at submission, not during preparation, and retain it until Close is confirmed.
+    struct ControlSession {
+        private(set) var needsClose = false
+
+        mutating func run(open: (() -> Void) throws -> Void, close: () throws -> Void,
+                          action: () throws -> Void) throws {
+            let result = Result {
+                try open { needsClose = true }
+                try action()
+            }
+            try finish(close)
+            try result.get()
+        }
+
+        mutating func finish(_ close: () throws -> Void) throws {
+            guard needsClose else { return }
+            try close()
+            needsClose = false
+        }
+    }
+
     private func withController(_ action: (Controller) throws -> Void) throws {
         let hub = try controller()
         guard try hub.read(0x4b1, 1) == [0] else { throw G5Error("The dock controller is busy.") }
-        try hub.open()
-        do {
+        try session.run(open: hub.open, close: hub.close) {
             guard try model.acceptsBoard(hub.status(0x1700, 16)) else {
                 throw G5Error("This \(model.rawValue) board isn’t supported.")
             }
             try action(hub)
-        } catch {
-            try hub.close()
-            throw error
         }
-        try hub.close()
     }
 
     private struct Controller {
@@ -350,8 +374,13 @@ final class ViewXpandDock: @unchecked Sendable {
             }
         }
 
-        private func command(_ code: UInt8) throws {
+        func requireIdle() throws {
             guard try read(0x4b2, 1)[0] & 128 == 0 else { throw G5Error("The dock controller is busy.") }
+        }
+
+        private func command(_ code: UInt8, willSend: () -> Void = {}) throws {
+            try requireIdle()
+            willSend()
             try send(0x4b2, [128 | code])
             let deadline = DispatchTime.now() + .seconds(3)
             repeat {
@@ -365,11 +394,11 @@ final class ViewXpandDock: @unchecked Sendable {
             throw G5Error("The dock controller timed out.")
         }
 
-        func open() throws {
+        func open(willSend: () -> Void) throws {
             try send(0x4c0, Array("PRIUS".utf8))
             try send(0x4bc, [0, 0, 0, 0])
             try send(0x4b8, [5, 0, 0, 0])
-            try command(1)
+            try command(1, willSend: willSend)
         }
         func close() throws { try command(2) }
 

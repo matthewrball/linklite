@@ -3,6 +3,7 @@
 import AppKit
 import CDLLite
 import IOKit
+import ScreenCaptureKit
 
 // Only matched boards can select a temporary split. Other hubs must supply the
 // wide mode themselves and get explicit consent for this exact display UUID.
@@ -33,6 +34,21 @@ enum SplitLink: Sendable {
         isSpan ? defaults.bool(forKey: enableKey) : !defaults.bool(forKey: enableKey)
     }
 
+    func setEnabled(_ enabled: Bool, in defaults: UserDefaults) {
+        defaults.set(isSpan ? enabled : !enabled, forKey: enableKey)
+    }
+
+    // Stop Sharing can leave the system-wide permission intact. A wake, poll or relaunch
+    // must not turn this pair back on until the user enables it in the menu.
+    func disableIfUserStopped(_ error: Error, in defaults: UserDefaults) -> Bool {
+        let reason = error as NSError
+        guard reason.domain == SCStreamErrorDomain,
+            reason.code == SCStreamError.Code.userStopped.rawValue ||
+            reason.code == SCStreamError.Code.userDeclined.rawValue else { return false }
+        setEnabled(false, in: defaults)
+        return true
+    }
+
     static func uuid(_ id: CGDirectDisplayID) -> String? {
         guard let value = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }
         return CFUUIDCreateString(nil, value) as String
@@ -43,6 +59,15 @@ enum SplitLink: Sendable {
         case .managed(let dock): return dock.connected
         case .span(let id, let uuid, let branch):
             return CGDisplayIsOnline(id) != 0 && Self.uuid(id) == uuid && Self.branch()?.id == branch
+        }
+    }
+
+    // A span changes only the pinned Mac display. A second DP branch blocks new probes,
+    // but doesn't prevent restoring that display's own mode and position.
+    func canRestorePosition(display: CGDirectDisplayID, uuid: String) -> Bool {
+        switch self {
+        case .managed(let dock): return dock.connected
+        case .span(let id, let original, _): return id == display && original == uuid
         }
     }
 

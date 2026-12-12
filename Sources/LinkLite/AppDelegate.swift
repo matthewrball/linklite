@@ -64,6 +64,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         g5.refresh()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        g5.stop { error in
+            let alert = NSAlert()
+            alert.messageText = "LinkLite couldn’t restore your displays"
+            alert.informativeText = "\(error.localizedDescription)\n\nIf you quit now, you may need to reset the layout in Displays or turn the dock off and on."
+            alert.addButton(withTitle: "Retry")
+            alert.addButton(withTitle: "Quit Anyway")
+            sender.activate(ignoringOtherApps: true)
+            return alert.runModal() == .alertFirstButtonReturn
+        }
+        return .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         g5.stop()
         host.stop()

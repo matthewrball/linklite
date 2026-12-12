@@ -3,6 +3,7 @@
 import CoreGraphics
 import IOKit
 import Foundation
+import ScreenCaptureKit
 import XCTest
 @testable import LinkLite
 
@@ -233,6 +234,62 @@ final class G5Tests: XCTestCase {
             }
         }
         XCTAssertThrowsError(try SplitSelection(model: .hpG5, bytes: mirror))
+    }
+
+    func testStopSharingDisablesBothDesktopsEvenAfterWakeOrReconnect() throws {
+        let suite = "LinkLiteTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let hp = SplitLink.managed(ViewXpandDock(model: .hpG5, usbID: 17, branch: 23))
+        let span = SplitLink.span(display: 5, uuid: "approved", branch: 23)
+        let stopped = SCStreamError.Code.userStopped.rawValue
+        for link in [hp, span] {
+            link.setEnabled(true, in: defaults)
+            for error in [NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.noCaptureSource.rawValue),
+                          NSError(domain: NSCocoaErrorDomain, code: stopped)] {
+                XCTAssertFalse(link.disableIfUserStopped(error, in: defaults))
+                XCTAssertTrue(link.enabled(in: defaults))
+            }
+            for code in [stopped, SCStreamError.Code.userDeclined.rawValue] {
+                XCTAssertTrue(link.disableIfUserStopped(NSError(domain: SCStreamErrorDomain, code: code), in: defaults))
+                let action = G5Activity().action(state: .paused, both: true, retry: true, enabled: link.enabled(in: defaults))
+                XCTAssertEqual(action, .release(.disabled))
+                link.setEnabled(true, in: defaults)
+                XCTAssertTrue(link.enabled(in: defaults))
+            }
+        }
+    }
+
+    func testSpanRestoreRequiresOriginalDisplayButNotAUniqueBranch() {
+        let span = SplitLink.span(display: 5, uuid: "original", branch: 23)
+        XCTAssertTrue(span.canRestorePosition(display: 5, uuid: "original"))
+        XCTAssertFalse(span.canRestorePosition(display: 5, uuid: "replacement"))
+        XCTAssertFalse(span.canRestorePosition(display: 9, uuid: "original"))
+    }
+
+    func testFailedOpenOnlyClosesSubmittedSessionsAndKeepsUnconfirmedCloseForRetry() throws {
+        var session = ViewXpandDock.ControlSession()
+        let failure = G5Error("Lost reply")
+        var closes = 0
+        XCTAssertThrowsError(try session.run(open: { _ in throw failure }, close: { closes += 1 }) {
+            XCTFail("Setup failed before submission")
+        })
+        XCTAssertEqual(closes, 0)
+        XCTAssertThrowsError(try session.run(open: { submit in submit(); throw failure }, close: {
+            closes += 1
+            throw failure
+        }) {
+            XCTFail("Open wasn't confirmed")
+        })
+        XCTAssertEqual(closes, 1)
+        XCTAssertTrue(session.needsClose)
+        try session.finish { closes += 1 }
+        try session.finish { closes += 1 }
+        XCTAssertEqual(closes, 2)
+        XCTAssertFalse(session.needsClose)
+        XCTAssertThrowsError(try session.run(open: { $0() }, close: { closes += 1 }) { throw failure })
+        XCTAssertEqual(closes, 3)
+        XCTAssertFalse(session.needsClose)
     }
 
     func testSpanPollKeepsConsentAcrossTwoOneTwoSinks() {

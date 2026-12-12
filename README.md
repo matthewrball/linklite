@@ -59,6 +59,8 @@ If both external monitors show the same picture but **System Settings → Displa
 
 You may also see **G5 Output** in Displays. Leave it in place: LinkLite sends the two desktops side by side over that one wide signal, and the dock's ViewXpand mode sends a different half to each monitor. No firmware update, DisplayLink Manager or second Mac cable is needed.
 
+Choosing **Stop Sharing** in macOS turns off both desktops until you turn extension back on in LinkLite. If LinkLite can’t restore the original display when you quit, disconnect any second dock and choose **Retry**. Choosing **Quit Anyway** may leave the dock in split mode until you turn it off and on.
+
 ## Dell WD19 and Lenovo ThinkPad 40AN on Mac
 
 **Experimental, source build only.** If your two monitors mirror each other, LinkLite can now try to switch these docks to two desktops automatically. **Neither model has been tested with LinkLite on physical hardware.** The automatic path targets these specific Synaptics hubs, not every dock with a similar name.

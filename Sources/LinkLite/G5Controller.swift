@@ -80,7 +80,7 @@ final class G5Controller {
     func toggle() {
         guard let link else { return }
         enabled.toggle()
-        UserDefaults.standard.set(link.isSpan ? enabled : !enabled, forKey: link.enableKey)
+        link.setEnabled(enabled, in: .standard)
         if !enabled { operation?.cancel() }
         retry()
     }
@@ -207,6 +207,11 @@ final class G5Controller {
         do {
             try await drive(link)
         } catch {
+            if link.disableIfUserStopped(error, in: .standard) {
+                enabled = false
+                await release(.disabled)
+                return
+            }
             if Task.isCancelled && state == .paused { return }
             if resuming && !Task.isCancelled {
                 // Wake may have reset the hub or invalidated the old display IDs. Start fresh once.
@@ -258,8 +263,14 @@ final class G5Controller {
                 guard let self, self.output === next else { return }
                 log.error("G5 capture stopped: \(error.localizedDescription, privacy: .public)")
                 self.operation?.cancel()
-                self.output?.pause()
-                self.state = self.state == .live ? .paused : .failed(error.localizedDescription)
+                if link.disableIfUserStopped(error, in: .standard) {
+                    self.enabled = false
+                    self.state = .paused
+                    next?.stop()
+                } else {
+                    next?.pause()
+                    self.state = self.state == .live ? .paused : .failed(error.localizedDescription)
+                }
                 self.refresh()
             }
             try await next.connect()
@@ -276,7 +287,7 @@ final class G5Controller {
         output.stop()
         await restore(to: next) {
             if case .managed(let dock) = link { try await dock.restore() }
-            if link.connected { try output.restorePosition() }
+            try output.restorePosition()
         }
     }
 
@@ -314,17 +325,21 @@ final class G5Controller {
         state = next
     }
 
-    func stop() {
+    func stop(retry: (Error) -> Bool = { _ in false }) {
         guard !quitting else { return }
         quitting = true
         scheduled?.cancel()
         operation?.cancel()
         output?.stop()
-        do {
-            if case .managed(let dock) = link { try dock.restoreAtQuit() }
-            if link?.connected == true { try output?.restorePosition() }
-        } catch {
-            log.error("G5 quit: \(error.localizedDescription, privacy: .public)")
+        while true {
+            do {
+                if case .managed(let dock) = link { try dock.restoreAtQuit() }
+                try output?.restorePosition()
+                return
+            } catch {
+                log.error("G5 quit: \(error.localizedDescription, privacy: .public)")
+                guard retry(error) else { return }
+            }
         }
     }
 }

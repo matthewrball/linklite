@@ -1,6 +1,6 @@
 # Privacy Policy
 
-_Last updated: November 4, 2026 · Applies to the LinkLite macOS application._
+_Last updated: December 12, 2026 · Applies to the LinkLite macOS application._
 
 LinkLite is a free, open-source macOS app. It has no account system, analytics SDK, advertising, crash reporter, or telemetry. Its only network connections are update checks and downloads from GitHub. It does not send your settings, display information, usage statistics, or screen contents to its maintainer or to anyone else.
 
@@ -24,6 +24,8 @@ macOS has no public way for an app to provide a display, so LinkLite creates a v
 For automatic split displays, LinkLite checks the dock model, firmware, connected ports and timing. On an HP USB-C Dock G5 it also reads both monitor descriptions. On a Dell WD19 or Lenovo 40AN it reads the display information the dock sends to the Mac. The manual wide-display option checks the connected monitor count. LinkLite combines the two virtual desktops locally into one DisplayPort signal for the dock to split. It doesn't capture the combined output or save frames to disk.
 
 LinkLite uses that permission only to capture the virtual displays it created for the dock. It asks macOS for the list of displays only to find its own, and never captures your built-in screen, other monitors, or individual windows. On DisplayLink hardware, captured pixels are compressed in memory and sent to the dock over USB. They are never written to disk or sent anywhere else.
+
+For split displays, choosing **Stop Sharing** in macOS turns off both desktops. They stay off until you turn extension back on in LinkLite for that dock model or wide display.
 
 ## Data kept on your Mac
 

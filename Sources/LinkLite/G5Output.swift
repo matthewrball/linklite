@@ -335,6 +335,7 @@ final class G5Output {
         // The physical ID can survive the EDID transition. Never reposition a replacement display.
         guard let originalOrigin, let originalUUID, CGMainDisplayID() == main, carrier != 0,
             CGDisplayIsOnline(carrier) != 0, SplitLink.uuid(carrier) == originalUUID,
+            link.canRestorePosition(display: carrier, uuid: originalUUID),
             independent(carrier, width: link.isSpan ? 3840 : 1920),
             originalMode != nil || CGDisplayBounds(carrier).origin != originalOrigin else { return }
         var config: CGDisplayConfigRef?
