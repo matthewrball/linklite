@@ -36,6 +36,7 @@ final class PanelModel: ObservableObject {
     @Published var monitors: [Monitor] = []
     @Published var g5: G5State = .absent
     @Published var g5Enabled = false
+    @Published var isSpan = false
     var toggleG5: () -> Void = {}
     var swapG5: () -> Void = {}
     var retryG5: () -> Void = {}
@@ -94,7 +95,7 @@ struct PanelView: View {
             }
             if model.g5 != .absent {
                 VStack(spacing: 0) {
-                    SettingRow(symbol: "display.2", title: "Extend G5 displays", subtitle: nil,
+                    SettingRow(symbol: "display.2", title: model.isSpan ? "Use two desktops" : "Extend G5 displays", subtitle: nil,
                                isOn: model.g5Enabled, action: model.toggleG5)
                     if model.g5 == .live {
                         Button(action: model.swapG5) {
@@ -282,7 +283,7 @@ private struct StatusCard: View {
         case .connected: "Connected"
         case .retrying: "Reconnecting"
         case .needsPermission: "Screen Recording needed"
-        case .g5: "HP USB-C Dock G5"
+        case .g5: model.isSpan ? "Wide DisplayPort output" : "HP USB-C Dock G5"
         }
     }
 
@@ -301,8 +302,11 @@ private struct StatusCard: View {
         case .g5:
             switch model.g5 {
             case .absent: return nil
-            case .disabled: return "Extended desktops are off."
-            case .waiting: return "Waiting for both HP VH240a monitors."
+            case .disabled:
+                return model.isSpan
+                    ? "Only turn this on if your dock sends a different half of 3840 × 1080 to each monitor."
+                    : "Extended desktops are off."
+            case .waiting: return "Waiting for both 1080p monitors."
             case .connecting: return "Setting up two desktops…"
             case .live: return "Two extended desktops"
             case .paused: return "Reconnecting displays…"

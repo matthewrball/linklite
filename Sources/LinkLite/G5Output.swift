@@ -125,35 +125,67 @@ final class G5Output {
     private var carrier: CGDirectDisplayID = 0
     private let main = CGMainDisplayID()
     private let originalOrigin: CGPoint?
+    private let originalUUID: String?
+    private var originalMode: CGDisplayMode?
+    private let link: SplitLink
     private var output: NSWindow?
+    private(set) var names = ["1080p display", "1080p display"]
     var onFailure: ((Error) -> Void)?
     var swapped: Bool { didSet { positionLayers() } }
 
-    init(swapped: Bool) {
+    init(link: SplitLink, swapped: Bool) {
+        self.link = link
         self.swapped = swapped
-        originalOrigin = Self.nativeScreen.map { CGDisplayBounds($0.displayID).origin }
+        let id = Self.externalScreen?.displayID
+        originalOrigin = id.map { CGDisplayBounds($0).origin }
+        originalUUID = id.flatMap(SplitLink.uuid)
     }
 
-    private static var nativeScreen: NSScreen? {
-        NSScreen.screens.first {
+    private static var externalScreen: NSScreen? {
+        guard CGDisplayIsBuiltin(CGMainDisplayID()) != 0, NSScreen.screens.count == 2 else { return nil }
+        return NSScreen.screens.first {
             let id = $0.displayID
-            return independent(id, width: 1920) && CGDisplayVendorNumber(id) == 0x220e
-                && CGDisplayModelNumber(id) == 0x3499 && CGDisplayCopyDisplayMode(id)?.refreshRate == 60
+            guard id != 0, CGDisplayIsActive(id) != 0, CGDisplayIsBuiltin(id) == 0,
+                CGDisplayIsInMirrorSet(id) == 0, let mode = CGDisplayCopyDisplayMode(id)
+            else { return false }
+            return mode.pixelHeight == 1080 && (mode.pixelWidth == 1920 || mode.pixelWidth == 3840)
         }
     }
 
-    private static var wideScreen: NSScreen? {
+    private var wideScreen: NSScreen? {
         NSScreen.screens.first {
             let id = $0.displayID
-            return independent(id, width: 3840) && CGDisplayVendorNumber(id) == 0x220e
-                && CGDisplayModelNumber(id) == 0x5353 && $0.backingScaleFactor == 1
-                && CGDisplayCopyDisplayMode(id)?.refreshRate == 60
+            guard independent(id, width: 3840), $0.backingScaleFactor == 1,
+                let mode = CGDisplayCopyDisplayMode(id), SplitLink.wide(mode) else { return false }
+            switch link {
+            case .g5: return Self.isG5Output(id)
+            case .span(let display, let uuid, _): return id == display && SplitLink.uuid(id) == uuid
+            }
         }
     }
 
-    static var candidate: Bool {
-        CGDisplayIsBuiltin(CGMainDisplayID()) != 0 && NSScreen.screens.count == 2
-            && (nativeScreen != nil || wideScreen != nil)
+    private static func isG5Output(_ id: CGDirectDisplayID) -> Bool {
+        CGDisplayVendorNumber(id) == 0x220e && CGDisplayModelNumber(id) == 0x5353
+    }
+
+    private static func g5Input(_ screen: NSScreen) -> Bool {
+        let id = screen.displayID
+        return screen.backingScaleFactor == 1 && CGDisplayCopyDisplayMode(id)?.refreshRate == 60
+            && (independent(id, width: 1920) || (independent(id, width: 3840) && isG5Output(id)))
+    }
+
+    static var candidate: Bool { externalScreen != nil }
+
+    static func detect() -> SplitLink? {
+        guard let screen = externalScreen else { return nil }
+        let id = screen.displayID
+        if let usbID = G5Dock.connectedID() {
+            guard g5Input(screen) else { return nil }
+            return .g5(G5Dock(usbID: usbID))
+        }
+        guard !isG5Output(id), let branch = SplitLink.branchID(), let uuid = SplitLink.uuid(id),
+            SplitLink.wideMode(id) != nil else { return nil }
+        return .span(display: id, uuid: uuid, branch: branch)
     }
 
     private func waitFor(_ message: String, retries: Int = 50, until ready: () -> Bool) async throws {
@@ -164,25 +196,47 @@ final class G5Output {
         if result == nil { throw G5Error(message) }
     }
 
-    func connect(to dock: G5Dock) async throws {
-        guard Self.candidate else { throw G5Error("The display arrangement changed.") }
-        try await dock.activate()
-        try await waitFor("macOS didn't activate the G5 output.", retries: 200) { Self.wideScreen != nil }
-        guard let screen = Self.wideScreen else { throw G5Error("The G5 output disconnected.") }
-        carrier = screen.displayID
-        try await dock.verifySplit()
+    func connect() async throws {
+        guard let screen = Self.externalScreen, link.connected else { throw G5Error("The display arrangement changed.") }
+        switch link {
+        case .g5(let dock):
+            guard Self.g5Input(screen) else { throw G5Error("Choose 1920 × 1080 at 60 Hz in Displays.") }
+            names = try await dock.activate()
+        case .span(let id, _, _):
+            guard id == screen.displayID, let active = CGDisplayCopyDisplayMode(id), let wide = SplitLink.wideMode(id)
+            else { throw G5Error("Choose 3840 × 1080 at 60 Hz in Displays.") }
+            carrier = id
+            if !SplitLink.wide(active) {
+                var config: CGDisplayConfigRef?
+                guard CGBeginDisplayConfiguration(&config) == .success, let config else {
+                    throw G5Error("Can’t begin a display mode change.")
+                }
+                guard CGConfigureDisplayWithDisplayMode(config, id, wide, nil) == .success else {
+                    CGCancelDisplayConfiguration(config)
+                    throw G5Error("macOS no longer offers the wide display mode.")
+                }
+                guard CGCompleteDisplayConfiguration(config, .forAppOnly) == .success else {
+                    throw G5Error("macOS rejected the wide display mode.")
+                }
+                originalMode = active
+            }
+        }
+        try await waitFor("macOS didn’t activate 3840 × 1080 at 60 Hz.", retries: 200) { self.wideScreen != nil }
+        guard let wide = wideScreen else { throw G5Error("The wide display disconnected.") }
+        carrier = wide.displayID
+        try await link.verifySplit()
         try Task.checkCancellation()
         desktops = try [Desktop(side: "Left", serial: 1), Desktop(side: "Right", serial: 2)]
         try await waitFor("The two desktops didn't become available.") {
             self.desktops.allSatisfy { independent($0.id, width: 1920) } && NSScreen.screens.count == 4
         }
         try arrange(above: main)
-        try await waitFor("macOS didn't apply the G5 layout.") { self.validLayout }
+        try await waitFor("macOS didn’t apply the two-display layout.") { self.validLayout }
         try await resume()
     }
 
     func resume() async throws {
-        guard validLayout else { throw G5Error("The G5 display arrangement changed.") }
+        guard validLayout else { throw G5Error("The display arrangement changed.") }
         for desktop in desktops {
             desktop.onFailure = { [weak self] error in self?.onFailure?(error) }
             try await desktop.start()
@@ -195,7 +249,7 @@ final class G5Output {
 
     private func showOutput() throws {
         guard validLayout, let screen = NSScreen.screens.first(where: { $0.displayID == carrier }) else {
-            throw G5Error("G5 output changed during setup.")
+            throw G5Error("The wide display changed during setup.")
         }
         let window = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -210,7 +264,7 @@ final class G5Output {
         window.orderFrontRegardless()
         output = window
         guard window.screen?.displayID == carrier, window.frame == screen.frame else {
-            throw G5Error("G5 output didn't cover both panels.")
+            throw G5Error("The wide output didn’t cover both monitors.")
         }
     }
 
@@ -233,12 +287,12 @@ final class G5Output {
             throw G5Error("Can't position the two separate desktops.")
         }
         guard CGCompleteDisplayConfiguration(config, .forAppOnly) == .success else {
-            throw G5Error("macOS rejected the G5 layout.")
+            throw G5Error("macOS rejected the two-display layout.")
         }
     }
 
     var validLayout: Bool {
-        guard main == CGMainDisplayID(), NSScreen.screens.count == 4, Self.wideScreen?.displayID == carrier,
+        guard main == CGMainDisplayID(), NSScreen.screens.count == 4, wideScreen?.displayID == carrier,
             desktops.count == 2, output == nil || output?.screen?.displayID == carrier,
             desktops.allSatisfy({ independent($0.id, width: 1920) }),
             let screen = NSScreen.screens.first(where: { $0.displayID == carrier })
@@ -276,12 +330,17 @@ final class G5Output {
 
     func restorePosition() throws {
         // The physical ID can survive the EDID transition. Never reposition a replacement display.
-        guard let originalOrigin, CGMainDisplayID() == main, independent(carrier, width: 1920),
-              CGDisplayVendorNumber(carrier) == 0x220e, CGDisplayModelNumber(carrier) == 0x3499,
-              CGDisplayBounds(carrier).origin != originalOrigin else { return }
+        guard let originalOrigin, let originalUUID, CGMainDisplayID() == main, carrier != 0,
+            CGDisplayIsOnline(carrier) != 0, SplitLink.uuid(carrier) == originalUUID,
+            independent(carrier, width: link.isSpan ? 3840 : 1920),
+            originalMode != nil || CGDisplayBounds(carrier).origin != originalOrigin else { return }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else {
             throw G5Error("Can't restore the previous arrangement.")
+        }
+        if let originalMode, CGConfigureDisplayWithDisplayMode(config, carrier, originalMode, nil) != .success {
+            CGCancelDisplayConfiguration(config)
+            throw G5Error("Can’t restore the original display mode.")
         }
         guard CGConfigureDisplayOrigin(config, carrier, Int32(originalOrigin.x), Int32(originalOrigin.y)) == .success else {
             CGCancelDisplayConfiguration(config)

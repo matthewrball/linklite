@@ -31,12 +31,16 @@ struct G5Activity {
     }
 }
 
-/// The G5 has no USB display heads. Only watch a plausible HP display, never scan other docks.
+/// Split displays have no USB display heads. Only the matched G5 can use dock control.
 /// Exactly one operation owns the physical link, from the first probe through rollback.
 @MainActor
 final class G5Controller {
-    private static let disabledKey = "DisableG5Extension"
-    private static let swappedKey = "SwapG5Outputs"
+    var isSpan: Bool { link?.isSpan == true }
+
+    func monitorName(at index: Int) -> String {
+        output?.names[swapped ? 1 - index : index] ?? "1080p display"
+    }
+
     var onChange: (() -> Void)?
     private(set) var state: G5State = .absent {
         didSet {
@@ -45,7 +49,7 @@ final class G5Controller {
             onChange?()
         }
     }
-    private var dock: G5Dock?
+    private var link: SplitLink?
     private var output: G5Output?
     private var pendingRestore: (target: G5State, apply: @MainActor () async throws -> Void)?
     private var operation: Task<Void, Never>?
@@ -56,8 +60,9 @@ final class G5Controller {
     private var retryRequested = false
     private var recheck = false
     private var probeFailed = false
-    private(set) var enabled = !UserDefaults.standard.bool(forKey: disabledKey)
-    private var swapped = UserDefaults.standard.bool(forKey: swappedKey)
+    private var retryDiscovery = false
+    private(set) var enabled = false
+    private var swapped = false
 
     func setDisplayLinkBusy(_ busy: Bool) {
         guard busy != displayLinkBusy else { return }
@@ -67,17 +72,19 @@ final class G5Controller {
     }
 
     func toggle() {
+        guard let link else { return }
         enabled.toggle()
-        UserDefaults.standard.set(!enabled, forKey: Self.disabledKey)
+        UserDefaults.standard.set(link.isSpan ? enabled : !enabled, forKey: link.enableKey)
         if !enabled { operation?.cancel() }
         retry()
     }
 
     func swap() {
-        guard state == .live else { return }
+        guard state == .live, let link else { return }
         swapped.toggle()
         output?.swapped = swapped
-        UserDefaults.standard.set(swapped, forKey: Self.swappedKey)
+        UserDefaults.standard.set(swapped, forKey: link.swapKey)
+        onChange?()
     }
 
     func retry() {
@@ -124,10 +131,11 @@ final class G5Controller {
         }
         guard pendingRestore != nil || output != nil || G5Output.candidate else {
             scheduled?.cancel()
-            dock = nil
+            link = nil
             state = .absent
             return
         }
+        retryDiscovery = true
         schedule(.milliseconds(350))
     }
 
@@ -147,7 +155,7 @@ final class G5Controller {
                 if recheck {
                     recheck = false
                     refresh()
-                } else if pendingRestore == nil && enabled && !displayLinkBusy && (output != nil || G5Output.candidate) {
+                } else if pendingRestore == nil && link != nil && enabled && !displayLinkBusy {
                     // A panel plugged into a running G5 need not cause a Mac hotplug event.
                     schedule(.seconds(4))
                 }
@@ -160,22 +168,34 @@ final class G5Controller {
             if pendingRestore == nil { recheck = true }
             return
         }
-        guard !displayLinkBusy, CGPreflightScreenCaptureAccess(), let usbID = G5Dock.connectedID() else {
+        guard !displayLinkBusy, CGPreflightScreenCaptureAccess() else {
             await release(.absent)
             return
         }
-        guard enabled else {
-            await release(.disabled)
-            return
-        }
-        if let dock, dock.usbID != usbID || (output != nil && output?.validLayout != true) {
+        if let link, !link.connected || (output != nil && output?.validLayout != true) {
             await release(.absent)
             recheck = true
             return
         }
-        guard output != nil || G5Output.candidate else { return }
-        let link = dock ?? G5Dock(usbID: usbID)
-        dock = link
+        if link == nil {
+            guard let detected = G5Output.detect() else {
+                // The display can appear before its USB hub. Do not keep polling unrelated monitors.
+                if retryDiscovery {
+                    retryDiscovery = false
+                    schedule(.seconds(4))
+                }
+                return
+            }
+            probeFailed = false
+            link = detected
+            enabled = detected.enabled(in: .standard)
+            swapped = UserDefaults.standard.bool(forKey: detected.swapKey)
+        }
+        guard let link else { return }
+        if !enabled && (!link.isSpan || output != nil) {
+            await release(.disabled)
+            return
+        }
         let resuming = state == .paused
         do {
             try await drive(link)
@@ -193,19 +213,34 @@ final class G5Controller {
         }
     }
 
-    private func drive(_ link: G5Dock) async throws {
+    private func drive(_ link: SplitLink) async throws {
         let both: Bool
         do {
             both = try await link.hasPair()
             probeFailed = false
         } catch {
             // Allow one failed AUX read during training, not an unbounded retry of mode changes.
+            if link.isSpan && output == nil && probeFailed {
+                await release(.absent)
+                return
+            }
             if probeFailed || Task.isCancelled { throw error }
             probeFailed = true
             recheck = true
             return
         }
         try Task.checkCancellation()
+        if link.isSpan {
+            // Never offer an ordinary ultrawide as a dock, or infer user consent from its resolution.
+            guard both else {
+                await release(.absent)
+                return
+            }
+            guard enabled else {
+                await release(.disabled)
+                return
+            }
+        }
         let action = activity.action(state: state, both: both, retry: retryRequested)
         retryRequested = false
         switch action {
@@ -214,14 +249,14 @@ final class G5Controller {
             await release(.waiting)
             return
         case .resume:
-            guard let output else { throw G5Error("The G5 desktops are no longer available.") }
+            guard let output else { throw G5Error("The two desktops are no longer available.") }
             state = .connecting
             try await link.verifySplit()
             try Task.checkCancellation()
             try await output.resume()
         case .connect:
             state = .connecting
-            let next = G5Output(swapped: swapped)
+            let next = G5Output(link: link, swapped: swapped)
             output = next
             next.onFailure = { [weak self, weak next] error in
                 guard let self, self.output === next else { return }
@@ -231,21 +266,21 @@ final class G5Controller {
                 self.state = self.state == .live ? .paused : .failed(error.localizedDescription)
                 self.refresh()
             }
-            try await next.connect(to: link)
+            try await next.connect()
         }
         try Task.checkCancellation()
         state = .live
     }
 
     private func release(_ next: G5State) async {
-        guard let dock, let output else {
+        guard let link, let output else {
             finishRelease(next)
             return
         }
         output.stop()
         await restore(to: next) {
-            try await dock.restore()
-            if dock.usbID == G5Dock.connectedID() { try output.restorePosition() }
+            if case .g5(let dock) = link { try await dock.restore() }
+            if link.connected { try output.restorePosition() }
         }
     }
 
@@ -272,10 +307,8 @@ final class G5Controller {
 
     private func finishRelease(_ next: G5State) {
         output = nil
+        if next == .absent { link = nil }
         state = next
-        // After failure, remember which USB connection failed until retry or reconnect.
-        if case .failed = next { return }
-        dock = nil
     }
 
     func stop() {
@@ -285,8 +318,8 @@ final class G5Controller {
         operation?.cancel()
         output?.stop()
         do {
-            try dock?.restoreAtQuit()
-            if let dock, dock.usbID == G5Dock.connectedID() { try output?.restorePosition() }
+            if case .g5(let dock) = link { try dock.restoreAtQuit() }
+            if link?.connected == true { try output?.restorePosition() }
         } catch {
             log.error("G5 quit: \(error.localizedDescription, privacy: .public)")
         }

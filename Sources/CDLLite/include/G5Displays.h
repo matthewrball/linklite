@@ -13,7 +13,11 @@ IOReturn IOAVServiceCopyEDID(CFTypeRef, CFDataRef *) G5_WEAK;
 IOReturn IOAVServiceSetVirtualEDIDMode(CFTypeRef, uint32_t, CFDataRef) G5_WEAK;
 #undef G5_WEAK
 
+static inline bool LLDPReadAvailable(void) {
+    return IODPDeviceCreateWithService && IODPDeviceReadDPCD;
+}
+
 static inline bool LLG5APIsAvailable(void) {
-    return IODPDeviceCreateWithService && IODPDeviceReadDPCD && IODPDeviceWriteDPCD &&
+    return LLDPReadAvailable() && IODPDeviceWriteDPCD &&
            IOAVServiceCreateWithService && IOAVServiceCopyEDID && IOAVServiceSetVirtualEDIDMode;
 }

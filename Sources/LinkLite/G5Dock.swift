@@ -52,7 +52,7 @@ final class G5Dock: @unchecked Sendable {
         }
     }
 
-    private static func external(_ name: String, matching: ([String: Any]) -> Bool) throws -> io_service_t {
+    static func external(_ name: String, matching: ([String: Any]) -> Bool) throws -> io_service_t {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(0, IOServiceMatching(name), &iterator) == KERN_SUCCESS else {
             throw G5Error("Cannot enumerate \(name).")
@@ -91,48 +91,77 @@ final class G5Dock: @unchecked Sendable {
     private func edid() throws -> Data {
         var data: Unmanaged<CFData>?
         guard let av, IOAVServiceCopyEDID(av, &data) == 0, let data else {
-            throw G5Error("Cannot read the HP display timing.")
+            throw G5Error("Cannot read the display timing.")
         }
         return data.takeRetainedValue() as Data
     }
 
-    private static func isVH240a(_ block: Data) -> Bool {
+    // Require the same progressive CTA 1080p60 raster and sync pulses, not the same panel brand,
+    // serial, dimensions, descriptor order or marketing name.
+    private static func is1080p(_ block: Data) -> Bool {
         block.startIndex == 0 && block.count == 128 && block.reduce(0, &+) == 0
-            && block.starts(with: [0, 255, 255, 255, 255, 255, 255, 0, 0x22, 0x0e, 0x99, 0x34])
-            && block[54..<72].elementsEqual([
-                2, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0, 15, 40, 0x21, 0, 0, 0x1e,
-            ]) && block[95..<104].elementsEqual("HP VH240a".utf8)
+            && block.starts(with: [0, 255, 255, 255, 255, 255, 255, 0])
+            && block[8] & 0x80 == 0 && (block[8] != 0 || block[9] != 0)
+            && block[18] == 1 && (3...4).contains(block[19]) && block[20] & 0x80 != 0
+            && block[24] & 2 != 0 && block[126] <= 1
+            && block[54..<66].elementsEqual([2, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0])
+            && block[69..<72].elementsEqual([0, 0, 0x1e])
     }
 
-    // Host-only override: retain 1080p60 as a fallback in CTA. Do not edit a monitor's EEPROM.
+    static func panelName(_ block: Data) -> String {
+        for offset in stride(from: 72, through: 108, by: 18) {
+            guard block[offset..<(offset + 5)].elementsEqual([0, 0, 0, 252, 0]) else { continue }
+            let name = block[(offset + 5)..<(offset + 18)].prefix { $0 != 10 && $0 != 0 }
+            return MonitorLimits.displayName(String(decoding: name, as: UTF8.self), fallback: "1080p display")
+        }
+        return "1080p display"
+    }
+
+    // Host-only override. A monitor's physical size is not a timing; the G5 is the wide display.
     static func carrier(_ original: Data) throws -> Data {
-        guard original.count == 256, isVH240a(original.prefix(128)), original[126] == 1,
-            original[128...].reduce(0, &+) == 0, original[128..<131].elementsEqual([2, 3, 34]),
-            original[72..<82].elementsEqual([0, 0, 0, 0xfd, 0, 50, 60, 30, 80, 17]),
-            original[150..<159].elementsEqual([0x68, 3, 12, 0, 16, 0, 0, 34, 0]),
-            original[162..<180] == original[54..<72]
-        else { throw G5Error("Unexpected HP VH240a timing or extension block.") }
+        guard is1080p(original.prefix(128)), original.count == 128 * (1 + Int(original[126])) else {
+            throw G5Error("Use monitors with a preferred resolution of 1920 × 1080 at 60 Hz.")
+        }
         var timing = original
-        // Distinct from the physical monitor so macOS keeps the original layout intact.
-        timing[10] = 0x53
-        timing[11] = 0x53
-        timing.replaceSubrange(95..<108, with: "G5 Output\n   ".utf8)
-        // 3840 active + 280 blanking, 1125 lines, 60 Hz = 278.10 MHz. Preserve both sync pulses.
-        timing[54] = 0xa2
-        timing[55] = 0x6c
-        timing[56] = 0
-        timing[58] = 0xf1
+        // Dedicated HP dock identity, independent of the downstream manufacturer.
+        timing.replaceSubrange(8..<12, with: [0x22, 0x0e, 0x53, 0x53])
         timing[21] = 106
-        timing[66] = 30
-        timing[68] = 0x41  // total physical width in cm and mm
-        timing[81] = 28
-        timing[157] = 56  // both upstream clock limits must cover 278.10 MHz
-        for base in [0, 128] { timing[base + 127] = 0 &- timing[base..<(base + 127)].reduce(0, &+) }
+        // 3840 active + 280 blanking, 1125 lines, 60 Hz = 278.10 MHz.
+        timing.replaceSubrange(54..<72, with: [
+            0xa2, 0x6c, 0, 0x18, 0xf1, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0, 30, 40, 0x41, 0, 0, 0x1e,
+        ])
+        timing.replaceSubrange(72..<90, with: [0, 0, 0, 253, 0, 50, 60, 30, 80, 28, 0, 10, 32, 32, 32, 32, 32, 32])
+        timing.replaceSubrange(90..<108, with: [0, 0, 0, 252, 0] + Array("G5 Output\n   ".utf8))
+        if original.count == 256 {
+            guard original[128...].reduce(0, &+) == 0, original[128] == 2, original[129] == 3,
+                (4...127).contains(original[130])
+            else { throw G5Error("Unsupported display extension block.") }
+            // CTA blocks vary in size and order. Only change an HDMI vendor block's TMDS limit.
+            let end = 128 + Int(original[130])
+            var offset = 132
+            while offset < end {
+                let header = original[offset]
+                let size = Int(header & 31)
+                guard offset + 1 + size <= end else { throw G5Error("Truncated display capability block.") }
+                if header >> 5 == 3, size >= 7, original[(offset + 1)..<(offset + 4)].elementsEqual([3, 12, 0]) {
+                    timing[offset + 7] = max(56, original[offset + 7])
+                }
+                offset += 1 + size
+            }
+            timing[255] = 0 &- timing[128..<255].reduce(0, &+)
+        }
+        // Preserve the serial descriptor when the original 1080p timing already exists in CTA.
+        let fallback = original.count == 256 ? 128 + Int(original[130]) : 128
+        if original.count == 128 || fallback + 18 > 255 || original[fallback..<(fallback + 18)] != original[54..<72]
+            || !original[108..<113].elementsEqual([0, 0, 0, 255, 0]) {
+            timing.replaceSubrange(108..<126, with: original[54..<72])
+        }
+        timing[127] = 0 &- timing[..<127].reduce(0, &+)
         return timing
     }
 
     static func compatiblePair(native: Data, first: Data, second: Data) -> Bool {
-        first.count == 128 && first == native.prefix(128) && isVH240a(first) && isVH240a(second) && first != second
+        first == native.prefix(128) && is1080p(first) && is1080p(second) && first != second
     }
 
     static func splitConfirmed(_ state: [UInt8]) -> Bool {
@@ -147,25 +176,28 @@ final class G5Dock: @unchecked Sendable {
         try await perform { try self.controller().read(0x200, 1) == [2] }
     }
 
-    func activate() async throws {
+    func activate() async throws -> [String] {
         try await perform { try self.selectTiming() }
     }
 
-    private func selectTiming() throws {
+    private func selectTiming() throws -> [String] {
         guard !closed else { throw CancellationError() }
         try openAV()
         let current = try edid()
         var timing = Data()
+        var names: [String] = []
         try withController { hub in
             guard try hub.read(0x200, 1) == [2] else { throw G5Error("Both G5 monitors must be on.") }
             // Read the physical timing too: a previous interrupted session may have left our override.
-            let native = Data(try hub.status(0x1600, 256))
+            guard current.count == 128 || current.count == 256 else { throw G5Error("Unsupported display data length.") }
+            let native = Data(try hub.status(0x1600, current.count))
             timing = try Self.carrier(native)
             let first = Data(try hub.status(0x0bf2 + 0x14, 128))
             let second = Data(try hub.status(0x0ee4 + 0x14, 128))
             guard Self.compatiblePair(native: native, first: first, second: second) else {
-                throw G5Error("This G5 setup needs two HP VH240a monitors at 1080p60.")
+                throw G5Error("Connect two distinct monitors that both prefer 1920 × 1080 at 60 Hz.")
             }
+            names = [Self.panelName(first), Self.panelName(second)]
             let mode = try hub.status(0x1740, 4)
             if current == timing, mode == [2, 0, 0, 0] {
                 selected = true
@@ -183,13 +215,14 @@ final class G5Dock: @unchecked Sendable {
                 try hub.setSplit(true)
             }
         }
-        if override != nil { return }
+        if override != nil { return names }
         guard Self.connectedID() == usbID, try edid() == current, let av,
             IOAVServiceSetVirtualEDIDMode(av, 1, timing as CFData) == 0
         else {
             throw G5Error("macOS rejected the temporary G5 timing.")
         }
         override = timing
+        return names
     }
 
     func verifySplit() async throws {

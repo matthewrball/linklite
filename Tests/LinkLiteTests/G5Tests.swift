@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import CoreGraphics
+import IOKit
 import Foundation
 import XCTest
 @testable import LinkLite
@@ -10,12 +12,12 @@ final class G5Tests: XCTestCase {
         var data = Data(repeating: 0, count: 256)
         data[0..<12] = Data([0, 255, 255, 255, 255, 255, 255, 0, 0x22, 0x0e, 0x99, 0x34])
         data[12] = serial
-        data[18..<24] = Data([1, 3, 128, 53, 30, 120])
+        data[18..<25] = Data([1, 3, 128, 53, 30, 120, 0x2a])
         data[54..<72] = Data([2, 58, 128, 24, 113, 56, 45, 64, 88, 44, 69, 0, 15, 40, 33, 0, 0, 30])
         data[72..<82] = Data([0, 0, 0, 253, 0, 50, 60, 30, 80, 17])
         data[90..<108] = Data([0, 0, 0, 252, 0] + Array("HP VH240a\n   ".utf8))
         data[126] = 1
-        data[128..<131] = Data([2, 3, 34])
+        data[128..<150] = Data([2, 3, 34, 241, 73, 0, 31, 4, 19, 3, 18, 2, 17, 1, 35, 9, 7, 7, 131, 1, 0, 0])
         data[150..<159] = Data([104, 3, 12, 0, 16, 0, 0, 34, 0])
         data[162..<180] = data[54..<72]
         for base in [0, 128] { data[base + 127] = 0 &- data[base..<(base + 127)].reduce(0, &+) }
@@ -39,7 +41,40 @@ final class G5Tests: XCTestCase {
         XCTAssertNotEqual(wide[10..<12], native[10..<12])
     }
 
-    func testRefusesUnknownEDIDAndTwoCopiesOfTheSameMonitor() {
+    func testMixedBrandsAndBaseOnlyEDIDKeepTwo1080pTimings() throws {
+        let hp = panel(1)
+        var other = hp.prefix(128)
+        other[8..<12] = Data([0x10, 0xac, 0x34, 0x12])
+        other[19] = 4
+        other[66] = 20
+        other[72..<90] = Data([0, 0, 0, 252, 0] + Array("Other 24\n    ".utf8))
+        other[90..<108] = hp[72..<90]
+        other[126] = 0
+        other[127] = 0 &- other[..<127].reduce(0, &+)
+        XCTAssertTrue(G5Dock.compatiblePair(native: hp, first: hp.prefix(128), second: other))
+        XCTAssertTrue(G5Dock.compatiblePair(native: other, first: other, second: hp.prefix(128)))
+        XCTAssertEqual(G5Dock.panelName(other), "Other 24")
+        XCTAssertEqual(G5Dock.panelName(hp.prefix(128)), "HP VH240a")
+        let wide = try G5Dock.carrier(other)
+        XCTAssertEqual(wide.count, 128)
+        XCTAssertEqual(wide[54..<66], try G5Dock.carrier(hp)[54..<66])
+        XCTAssertEqual(wide[108..<126], other[54..<72])
+        XCTAssertEqual(wide.reduce(0, &+), 0)
+    }
+
+    func testMovedHDMIBlockAndMalformedCTA() throws {
+        var data = panel(1)
+        data[132..<159] = data[150..<159] + data[132..<150]
+        data[255] = 0 &- data[128..<255].reduce(0, &+)
+        let wide = try G5Dock.carrier(data)
+        XCTAssertEqual(wide[139], 56)
+        XCTAssertEqual(wide[141..<159], data[141..<159])
+        data[132] = 0x7f
+        data[255] = 0 &- data[128..<255].reduce(0, &+)
+        XCTAssertThrowsError(try G5Dock.carrier(data))
+    }
+
+    func testRefusesInvalidTimingAndTwoCopiesOfTheSameMonitor() {
         let native = panel(1), other = panel(2)
         let first = native.prefix(128), second = other.prefix(128)
         XCTAssertTrue(G5Dock.compatiblePair(native: native, first: first, second: second))
@@ -47,9 +82,10 @@ final class G5Tests: XCTestCase {
         XCTAssertFalse(G5Dock.compatiblePair(native: native, first: second, second: first))
         XCTAssertThrowsError(try G5Dock.carrier(native.prefix(128)))
         XCTAssertThrowsError(try G5Dock.carrier((Data([0]) + native).dropFirst()))
-        for offset in [10, 54, 95, 127, 150, 157, 162, 255] {
+        for (offset, mask) in [(0, 1), (8, 128), (18, 1), (20, 128), (24, 2), (54, 1), (56, 2),
+                              (59, 4), (71, 128), (126, 2), (127, 1), (128, 1), (130, 128), (255, 1)] {
             var invalid = native
-            invalid[offset] ^= 1
+            invalid[offset] ^= UInt8(mask)
             if offset != 127 && offset != 255 {
                 let base = (offset / 128) * 128
                 invalid[base + 127] = 0 &- invalid[base..<(base + 127)].reduce(0, &+)
@@ -59,6 +95,41 @@ final class G5Tests: XCTestCase {
                 XCTAssertFalse(G5Dock.compatiblePair(native: native, first: first, second: invalid.prefix(128)))
             }
         }
+    }
+
+    func testReadOnlySpanRequiresTwoSinksAndAnUnscaledProgressiveMode() {
+        XCTAssertTrue(SplitLink.twoSinks(2))
+        XCTAssertTrue(SplitLink.twoSinks(0x42))
+        for count: UInt8 in [0, 1, 3, 0x82, 0xff] { XCTAssertFalse(SplitLink.twoSinks(count)) }
+        func accepts(width: Int = 3840, height: Int = 1080, pixels: Int = 3840,
+                     refresh: Double = 60, flags: UInt32 = 0) -> Bool {
+            SplitLink.acceptsMode(width: width, height: height, pixelsWide: pixels, pixelsHigh: 1080,
+                                  hz: refresh, flags: flags)
+        }
+        XCTAssertTrue(accepts())
+        XCTAssertFalse(accepts(width: 1920, height: 540))
+        XCTAssertFalse(accepts(width: 1920, pixels: 1920))
+        XCTAssertFalse(accepts(pixels: 7680))
+        XCTAssertFalse(accepts(refresh: 30))
+        XCTAssertFalse(accepts(flags: UInt32(kDisplayModeInterlacedFlag)))
+        XCTAssertFalse(accepts(flags: UInt32(kDisplayModeStretchedFlag)))
+    }
+
+    func testSpanConsentNeverComesFromG5OrAnotherDisplay() throws {
+        let suite = "LinkLiteTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let hp = SplitLink.g5(G5Dock(usbID: 42))
+        let span = SplitLink.span(display: 2, uuid: "first", branch: 4)
+        let reconnect = SplitLink.span(display: 6, uuid: "first", branch: 9)
+        let another = SplitLink.span(display: 2, uuid: "second", branch: 4)
+        XCTAssertTrue(hp.enabled(in: defaults))
+        XCTAssertFalse(span.enabled(in: defaults))
+        defaults.set(true, forKey: span.enableKey)
+        defaults.set(true, forKey: hp.enableKey)
+        XCTAssertTrue(reconnect.enabled(in: defaults))
+        XCTAssertFalse(another.enabled(in: defaults))
+        XCTAssertFalse(hp.enabled(in: defaults))
     }
 
     func testWideInputAloneDoesNotProveTwoIndependentOutputs() {

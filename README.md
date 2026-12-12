@@ -11,7 +11,8 @@
   One small macOS menu-bar app. No login-window agent, no telemetry. Automatic updates.
   <br><br>
   <a href="#hp-usb-c-dock-g5-monitors-mirroring-on-mac">HP USB-C Dock G5 monitors mirroring on Mac?</a><br>
-  Try two independent 1080p desktops over one USB-C cable. Experimental, source build only.
+  Try two independent 1080p desktops over one USB-C cable. Experimental, source build only.<br>
+  <a href="#other-mst-docks-and-monitors-on-mac">Check other MST docks and monitor brands</a>
 </p>
 
 <p align="center">
@@ -49,13 +50,26 @@ If both external monitors show the same picture but **System Settings → Displa
 
 **LinkLite gives each monitor its own 1920 × 1080 desktop at 60 Hz.** Drag a window from one monitor to the other, or put a different app full screen on each. Your MacBook stays a third display. Both monitors stay plugged into the G5.
 
-**Experimental, not in the v0.3.20 download.** Tested on an Apple M5 Pro MacBook Pro running macOS 26.6, an HP USB-C Dock G5 (dock firmware 1.0.13.0, Synaptics VMM5323 05.05.005) and two HP VH240a monitors. LinkLite checks for this hub firmware, port pair and monitor timing. This is a workaround for that combination, **not general MST support for macOS**.
+**Experimental, not in the v0.3.20 download.** Tested on an Apple M5 Pro MacBook Pro running macOS 26.6, an HP USB-C Dock G5 (dock firmware 1.0.13.0, Synaptics VMM5323 05.05.005) and two HP VH240a monitors. Automatic setup checks the G5 board, hub firmware, port pair and both monitor timings. This is **not general MST support for macOS**.
 
 1. [Build LinkLite from source](CONTRIBUTING.md#getting-set-up). Leave the MacBook open as your main display, with just the G5 connected for video. Start with the external display set to 1920 × 1080 at 60 Hz, not mirrored to the MacBook.
 2. Open LinkLite and allow [Screen Recording](#why-does-linklite-need-screen-recording). LinkLite detects the pair automatically. Turn on **Open at login** to start it when you sign in.
 3. Look for **LinkLite Left** and **LinkLite Right** above the laptop in Displays. If they're reversed, choose **Swap left and right** in LinkLite. Turn off **Extend G5 displays** or quit LinkLite to restore the original output.
 
 You may also see **G5 Output** in Displays. Leave it in place: LinkLite sends the two desktops side by side over that one wide signal, and the dock's ViewXpand mode sends a different half to each monitor. No firmware update, DisplayLink Manager or second Mac cable is needed.
+
+## Other MST docks and monitors on Mac
+
+**Different monitors on the G5?** The two monitors can be different makes or sizes. Both must report the same standard 1920 × 1080 progressive, 60 Hz preferred timing and distinct display information (EDIDs). Selecting 1080p on a 4K monitor isn't enough. The HP VH240a pair is the hardware-tested combination. Other pairs are experimental.
+
+**Different dock?** LinkLite can turn an existing side-by-side signal into two Mac desktops. The dock must report two connected monitors and offer macOS a single **3840 × 1080 at 60 Hz** mode at 1× scale. With the MacBook open as the main display and only that dock connected for video:
+
+1. Confirm the dock sends the left and right halves of the wide picture to different monitors. This is sometimes called *span* or *ViewXpand* mode.
+2. Open LinkLite and turn on **Use two desktops** under **Wide DisplayPort output**. LinkLite remembers this choice for that display. Turn it off to return to the original layout.
+
+If your dock only offers a mirrored 1920 × 1080 picture, this option won't unlock it. The [Dell WD19](https://github.com/kksimp/wd19-split) and [Lenovo ThinkPad 40AN](https://tinkeringdao.dev/log/stretch-the-mac-vmm5322-dpcd/) have independent reports of hardware splitting on specific firmware. **LinkLite hasn't been tested on those docks and doesn't switch them out of mirror mode.** It sends no vendor commands on this path.
+
+[Report a working or unsupported setup](CONTRIBUTING.md#reporting-dock-compatibility) with the dock model, firmware, connected ports, monitor models and modes macOS offers. Don't include serial numbers.
 
 ## Install
 
@@ -110,6 +124,7 @@ The tradeoff: DisplayLink Manager compresses video on the GPU; LinkLite compress
 |---|---|
 | Humanscale M/Connect 2 (DL-6xxx "Ridge") | Historically tested with two 4K60 monitors; v0.3.7+ hardware requalification pending |
 | [HP USB-C Dock G5](#hp-usb-c-dock-g5-monitors-mirroring-on-mac) (VMM5323 05.05.005) | Experimental, source only: two HP VH240a monitors, independent 1080p60 desktops |
+| [Other DisplayPort MST docks](#other-mst-docks-and-monitors-on-mac) | Experimental, opt-in: requires an existing 3840 × 1080 hardware split across two monitors |
 | Dell D6000 and other DL-6xxx docks | Same protocol family; not individually certified |
 | DL-3xxx ("Ella") and DL-7400 ("Navarro") docks | Recognised by the protocol core; untested on macOS |
 | Macs | Apple silicon, macOS 12.3 or later; Intel not supported |

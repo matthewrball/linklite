@@ -135,6 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let showG5 = !host.screenRecordingDenied && host.engineState != DLL_STATE_ENGAGED && host.heads.isEmpty
         model.g5 = showG5 ? g5.state : .absent
         model.g5Enabled = g5.enabled
+        model.isSpan = g5.isSpan
         if host.screenRecordingDenied {
             model.status = .needsPermission
         } else if model.g5 != .absent {
@@ -151,7 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.stopProblem = host.stopProblem
         if model.g5 == .live {
             model.monitors = ["Left", "Right"].enumerated().map { index, side in
-                PanelModel.Monitor(id: UInt8(index), name: "HP VH240a · \(side)", detail: "1920 × 1080 · 60 Hz",
+                PanelModel.Monitor(id: UInt8(index), name: "\(g5.monitorName(at: index)) · \(side)", detail: "1920 × 1080 · 60 Hz",
                                    problem: nil, capturing: true, isLive: true)
             }
         } else {
