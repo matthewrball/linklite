@@ -4,6 +4,10 @@ All notable changes to LinkLite are documented here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Added (experimental)
+
+- Two independent 1080p60 desktops over a single HP USB-C Dock G5 connection on Mac. LinkLite detects the tested VMM5323 05.05.005 hub and two HP VH240a monitors, remembers left and right, and can restore the original output from the menu bar. This does not add general DisplayPort MST support.
+
 ## [0.3.20] - 2026-12-12
 
 ### Added (experimental)

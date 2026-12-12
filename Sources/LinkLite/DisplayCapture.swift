@@ -121,7 +121,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         return capture
     }
 
-    private static func shareableDisplay(_ displayID: CGDirectDisplayID) async throws -> SCDisplay {
+    static func shareableDisplay(_ displayID: CGDirectDisplayID) async throws -> SCDisplay {
         for attempt in 1...20 {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             if let display = content.displays.first(where: { $0.displayID == displayID }) {

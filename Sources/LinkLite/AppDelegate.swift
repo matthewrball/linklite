@@ -11,6 +11,7 @@ private let log = Logger(subsystem: "com.ball.linklite", category: "app")
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let host = DisplayHost()
+    private let g5 = G5Controller()
     private let updates = UpdateManager()
     private var statusItem: NSStatusItem?
     private let model = PanelModel()
@@ -33,6 +34,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if #available(macOS 13.0, *) {
             model.toggleOpenAtLogin = { [weak self] in self?.toggleOpenAtLogin() }
         }
+        model.toggleG5 = { [weak self] in self?.g5.toggle() }
+        model.swapG5 = { [weak self] in self?.g5.swap() }
+        model.retryG5 = { [weak self] in self?.g5.retry() }
         model.toggleAutomaticUpdates = { [weak self] in self?.toggleAutomaticUpdates() }
         model.checkForUpdates = { [weak self] in self?.checkForUpdates() }
         model.openScreenRecordingSettings = { [weak self] in self?.openScreenRecordingSettings() }
@@ -40,16 +44,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.setOrientation = { [weak self] head, orientation in self?.host.setOrientation(orientation, forHead: head) }
         panel.onShow = { [weak self] in
             self?.host.refreshScreenRecordingAccess()
+            self?.g5.refresh()
             self?.refreshPanel()
         }
 
         observeSleepAndWake()
-        host.onChange = { [weak self] in self?.refreshPanel() }
+        g5.onChange = { [weak self] in self?.refreshPanel() }
+        host.onChange = { [weak self] in
+            guard let self else { return }
+            self.g5.setDisplayLinkBusy(self.host.engineState == DLL_STATE_ENGAGED || !self.host.heads.isEmpty)
+            self.refreshPanel()
+        }
         host.start()
+        g5.refresh()
         refreshPanel()
     }
 
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        g5.refresh()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        g5.stop()
         host.stop()
     }
 
@@ -69,6 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     log.info("\(name.rawValue, privacy: .public): display power \(on ? "on" : "off")")
                     self?.host.setDisplayPower(on: on)
                     if on { self?.host.resumeCapture() }
+                    self?.g5.setPower(on: on)
                 }
             })
         }
@@ -76,14 +93,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspaceObservers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.host.refreshScreenRecordingAccess() }
+            MainActor.assumeIsolated {
+                self?.host.refreshScreenRecordingAccess()
+                self?.g5.refresh()
+            }
         })
         // Locking the screen stops every ScreenCaptureKit stream; restart them as soon as the
         // user is back, rather than waiting for the next scheduled retry.
         workspaceObservers.append(center.addObserver(
             forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.host.resumeCapture() }
+            MainActor.assumeIsolated {
+                self?.host.resumeCapture()
+                self?.g5.setLocked(false)
+            }
+        })
+        workspaceObservers.append(DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.g5.setLocked(true) }
         })
         workspaceObservers.append(DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
@@ -91,6 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated {
                 log.info("Screen unlocked")
                 self?.host.resumeCapture()
+                self?.g5.setLocked(false)
             }
         })
     }
@@ -103,8 +132,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshPanel() {
+        let showG5 = !host.screenRecordingDenied && host.engineState != DLL_STATE_ENGAGED && host.heads.isEmpty
+        model.g5 = showG5 ? g5.state : .absent
+        model.g5Enabled = g5.enabled
         if host.screenRecordingDenied {
             model.status = .needsPermission
+        } else if model.g5 != .absent {
+            model.status = .g5
         } else {
             switch host.engineState {
             case DLL_STATE_ENGAGED: model.status = .connected
@@ -115,22 +149,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         model.message = host.engineMessage
         model.stopProblem = host.stopProblem
-        model.monitors = host.heads.values
-            .sorted { $0.monitor.head < $1.monitor.head }
-            .map { head in
-                let monitor = head.monitor
-                return PanelModel.Monitor(
-                    id: monitor.head,
-                    name: monitor.name,
-                    detail: "\(monitor.width) × \(monitor.height) · \(monitor.effectiveRefreshHz) Hz",
-                    problem: head.problem,
-                    waiting: head.waitingForIdentity,
-                    capturing: head.captureRunning,
-                    orientation: head.orientation,
-                    rotationScope: host.rotationScope(forHead: monitor.head) ?? .followsMonitor,
-                    isLive: head.hasUsableFrame
-                )
+        if model.g5 == .live {
+            model.monitors = ["Left", "Right"].enumerated().map { index, side in
+                PanelModel.Monitor(id: UInt8(index), name: "HP VH240a · \(side)", detail: "1920 × 1080 · 60 Hz",
+                                   problem: nil, capturing: true, isLive: true)
             }
+        } else {
+            model.monitors = host.heads.values
+                .sorted { $0.monitor.head < $1.monitor.head }
+                .map { head in
+                    let monitor = head.monitor
+                    return PanelModel.Monitor(
+                        id: monitor.head,
+                        name: monitor.name,
+                        detail: "\(monitor.width) × \(monitor.height) · \(monitor.effectiveRefreshHz) Hz",
+                        problem: head.problem,
+                        waiting: head.waitingForIdentity,
+                        capturing: head.captureRunning,
+                        orientation: head.orientation,
+                        rotationScope: host.rotationScope(forHead: monitor.head) ?? .followsMonitor,
+                        isLive: head.hasUsableFrame
+                    )
+                }
+        }
         if #available(macOS 13.0, *) {
             let login = SMAppService.mainApp.status
             model.openAtLogin = login == .enabled
@@ -180,7 +221,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func quit() {
-        host.stop()
         NSApp.terminate(nil)
     }
 }
