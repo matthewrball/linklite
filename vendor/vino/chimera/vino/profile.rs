@@ -568,6 +568,11 @@ impl Allocation {
 }
 
 impl DockProfile {
+    /// Whether this is a DisplayLink Firefly, which takes memory-mapped strip lists.
+    pub fn is_firefly(&self) -> bool {
+        self.name.starts_with("Firefly")
+    }
+
     /// This dock's codec geometry, for the codec calls made before a DRM device exists.
     ///
     /// The steady-state path reads `VinoDrmData::geometry()` instead; both describe the same
@@ -582,6 +587,15 @@ impl DockProfile {
             self.protocol.dock_buffers,
         )
         .with_coding(self.protocol.code_tables)
+        // A Firefly reads its AC escapes wide and every other code narrow, as DLM's stream
+        // configuration states (measured: DLM frames decode 99.6% clean this way, 97.7% all-narrow).
+        .with_ac_coding(
+            if self.is_firefly() {
+                video_arm::CodeTables::Wide
+            } else {
+                self.protocol.code_tables
+            },
+        )
         .with_steady_sub_bit(self.protocol.steady_record_sub_bit)
     }
 }
@@ -697,6 +711,76 @@ pub(crate) static PROFILE_ELLA: DockProfile = DockProfile {
         stream_pacing: StreamPacing::new(8_000_000, 24_000_000),
         allocation: Allocation::Derived {
             bytes: 48 * 1024 * 1024,
+        },
+    },
+    quirks: Quirks {
+        shared_edid_handler: false,
+        edid_ready_reported: false,
+        split_full_packet_frame: true,
+    },
+};
+
+/// Elgato Prompter XL (`17e9:ff20`, Firefly firmware `FflyMoni` 12.4.23): a monitor, not a dock,
+/// with one built-in 1920x1080 panel. Bring-up (session, authentication, control plane) follows
+/// Ella with the differences measured against DLM 6.3 and noted where they are made; the pixels
+/// do not use Ella framing at all but the memory-mapped strip lists in `chimera/src/firefly.rs`.
+/// Fields that only Ella framing reads keep Ella's values.
+pub(crate) static PROFILE_FIREFLY: DockProfile = DockProfile {
+    name: "Firefly monitor (Elgato Prompter XL)",
+    topology: Topology {
+        video_endpoints: [0x02, 0x02, 0x02, 0x02],
+        // Pixels and the control plane share EP 0x02, as on Ella.
+        video_on_ctrl_pipe: true,
+        connectors: 1,
+    },
+    capabilities: Capabilities {
+        max_refresh_hz: 75,
+        // The panel's own EDID timing is 152.6 MHz (see `cp/mode.rs`).
+        max_connector_clock_khz: 165_000,
+        pixel_budget: 248_832_000,
+        hdr_capable: false,
+        // DLM sends no cursor messages to this device.
+        hw_cursor: false,
+    },
+    protocol: Protocol {
+        initial_vendor_state: 3,
+        per_connector_onehot: false,
+        reply_discipline: ReplyDiscipline::Drain,
+        video_commit_point: VideoCommitPoint::AfterFinalize,
+        dock_wide_modeset: false,
+        clear_mode_before_set: false,
+        blank_bracket: BlankBracket::MarkersHeld,
+        video_keepalive: false,
+        connector_selector_shift: 0,
+        stream_id_mask: 0x08,
+        strm2_marker: 0x10,
+        band_parity_bit: false,
+        strip_blocks_x: 8,
+        interlaced_bands: true,
+        dock_buffers: 3,
+        frame_delivery: FrameDelivery::new(3, 1, 3),
+        reports_presence: false,
+        steady_record_sub_bit: 0,
+        probe_bracket: ProbeBracket::DeferWithActiveSibling,
+        setup_polls: SetupPolls::new(2, 3, 3),
+        ep84_queue_depth: 1,
+        carrier_frames: 1,
+        arm_burst: false,
+        sink_down_state: 3,
+        // DLM leaves the sink in state 3 after the mode is set.
+        post_mode_sink_states: [3, 3],
+        pre_mode_sink_state: None,
+        stream_marker_kind: 0x01,
+        layout_word: 0x1800,
+        // DC and sync codes are narrow; the AC escapes are wide (see `DockProfile::geometry`).
+        code_tables: video_arm::CodeTables::Narrow,
+        dock_wide_init: true,
+        frame_period_ms: 16,
+        status_period_ms: 2500,
+        stream_pacing: StreamPacing::new(8_000_000, 24_000_000),
+        allocation: Allocation::Fixed {
+            stride: 0x0800,
+            rows: 0x0200,
         },
     },
     quirks: Quirks {
@@ -869,13 +953,13 @@ pub(crate) static PROFILE_NAVARRO: DockProfile = DockProfile {
 /// Declining a family is deliberate: an unrecognised device that says what it is produces a usable
 /// report, whereas a guessed profile produces a dock reset.
 ///
-/// Firefly has never been seen here at all.
+/// Firefly is placed for the Elgato Prompter XL, the one Firefly device measured so far.
 pub(crate) fn for_family(family: firmware::Family) -> Option<&'static DockProfile> {
     match family {
         firmware::Family::Ella => Some(&PROFILE_ELLA),
         firmware::Family::Ridge => Some(&PROFILE_RIDGE),
         firmware::Family::Navarro => Some(&PROFILE_NAVARRO),
-        firmware::Family::Firefly => None,
+        firmware::Family::Firefly => Some(&PROFILE_FIREFLY),
     }
 }
 
@@ -954,18 +1038,22 @@ mod tests {
             for_family(Family::Ella).unwrap(),
             &PROFILE_ELLA
         ));
-        assert!(for_family(Family::Firefly).is_none());
+        assert!(core::ptr::eq(
+            for_family(Family::Firefly).unwrap(),
+            &PROFILE_FIREFLY
+        ));
 
         // DL-3x00 is the only shape that shares the control pipe, and it is the only one allowed
         // to: `send_cp_reply` excludes scanout for the duration of a control message on such a
         // dock. A profile that starts sharing the pipe without that exclusion splits a record.
-        // Every family except Ella, which is the exception being pinned.
-        for family in [Family::Ridge, Family::Navarro, Family::Firefly] {
+        // Every family except Ella and Firefly, the exceptions being pinned.
+        for family in [Family::Ridge, Family::Navarro] {
             if let Some(profile) = for_family(family) {
                 assert!(!profile.topology.video_on_ctrl_pipe);
             }
         }
         assert!(PROFILE_ELLA.topology.video_on_ctrl_pipe);
+        assert!(PROFILE_FIREFLY.topology.video_on_ctrl_pipe);
 
         // Measured from a DLM capture of an Ella dock driving two 1920x1080 connectors: 992,496
         // strips at 30 distinct x positions 64 apart and 68 distinct y positions 16 apart, image

@@ -376,6 +376,11 @@ impl DockProfile {
         Self::for_family(family)
     }
 
+    /// Whether this is a DisplayLink Firefly, which takes memory-mapped strip lists.
+    pub fn is_firefly(&self) -> bool {
+        self.profile.is_firefly()
+    }
+
     /// Human name, logged so an unfamiliar unit identifies itself.
     pub fn name(&self) -> &'static str {
         self.profile.name
@@ -866,6 +871,18 @@ pub fn set_mode_profile(
     refresh_hz: u16,
 ) -> Result<Vec<u8>> {
     let raw = match (width, height, refresh_hz) {
+        (1920, 1080, 60) if dock.profile.is_firefly() => bindings::drm_display_mode {
+            clock: 152_600,
+            hdisplay: 1920,
+            hsync_start: 2000,
+            hsync_end: 2054,
+            htotal: 2192,
+            vdisplay: 1080,
+            vsync_start: 1083,
+            vsync_end: 1089,
+            vtotal: 1160,
+            flags: CTA_SYNC,
+        },
         (1280, 720, 60) => bindings::drm_display_mode {
             clock: 74_250,
             hdisplay: 1280,

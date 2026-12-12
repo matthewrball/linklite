@@ -2,6 +2,12 @@
 
 All notable changes to LinkLite are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added (experimental)
+
+- Elgato Prompter XL support. The Prompter XL is a DisplayLink Firefly monitor rather than a dock, and it takes pixels as memory-mapped strip lists rather than the stream other docks use. The picture is mirrored left to right for the prompter glass (`LINKLITE_FIREFLY_MIRROR=0` turns that off). Tested on one Prompter XL: the desktop, text and window drags display correctly, but motion is slower than under DisplayLink Manager.
+
 ## [0.3.19] - 2026-12-03
 
 ### Changed
