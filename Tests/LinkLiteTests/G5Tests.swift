@@ -86,6 +86,24 @@ final class G5Tests: XCTestCase {
         XCTAssertEqual(activity.action(state: .failed("timing"), both: true, retry: true), .connect)
     }
 
+    @MainActor
+    func testTransientRestoreErrorKeepsOriginalCleanupUntilItSucceeds() async {
+        let controller = G5Controller()
+        var attempts = 0
+        await controller.restore(to: .disabled) {
+            attempts += 1
+            if attempts == 1 { throw G5Error("Display service busy.") }
+        }
+        guard case .failed(let message) = controller.state else {
+            return XCTFail("LinkLite reported extension off while the wide timing was still active")
+        }
+        XCTAssertTrue(message.contains("Display service busy."))
+        await controller.retryRestore()
+        XCTAssertEqual(controller.state, .disabled)
+        await controller.retryRestore()
+        XCTAssertEqual(attempts, 2, "A completed cleanup must not overwrite a later display setting")
+    }
+
     func testWakeAndUnlockResumeOnlyWhenBothHaveHappened() {
         for wakeFirst in [true, false] {
             var activity = G5Activity(asleep: true, locked: true)

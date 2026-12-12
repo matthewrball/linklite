@@ -47,6 +47,7 @@ final class G5Controller {
     }
     private var dock: G5Dock?
     private var output: G5Output?
+    private var pendingRestore: (target: G5State, apply: @MainActor () async throws -> Void)?
     private var operation: Task<Void, Never>?
     private var scheduled: Task<Void, Never>?
     private var displayLinkBusy = false
@@ -121,7 +122,7 @@ final class G5Controller {
             recheck = true
             return
         }
-        guard output != nil || G5Output.candidate else {
+        guard pendingRestore != nil || output != nil || G5Output.candidate else {
             scheduled?.cancel()
             dock = nil
             state = .absent
@@ -146,13 +147,19 @@ final class G5Controller {
                 if recheck {
                     recheck = false
                     refresh()
-                } else if enabled && !displayLinkBusy && (output != nil || G5Output.candidate) {
+                } else if pendingRestore == nil && enabled && !displayLinkBusy && (output != nil || G5Output.candidate) {
                     // A panel plugged into a running G5 need not cause a Mac hotplug event.
                     schedule(.seconds(4))
                 }
             }
         }
         guard !Task.isCancelled else { return }
+        if pendingRestore != nil {
+            // Never activate a new pair over an unfinished restore, even if the setting changed.
+            await retryRestore()
+            if pendingRestore == nil { recheck = true }
+            return
+        }
         guard !displayLinkBusy, CGPreflightScreenCaptureAccess(), let usbID = G5Dock.connectedID() else {
             await release(.absent)
             return
@@ -231,16 +238,39 @@ final class G5Controller {
     }
 
     private func release(_ next: G5State) async {
-        let previous = output
-        previous?.stop()
-        if let dock, previous != nil {
-            do {
-                try await dock.restore()
-                if dock.usbID == G5Dock.connectedID() { try previous?.restorePosition() }
-            } catch {
-                log.error("G5 rollback: \(error.localizedDescription, privacy: .public)")
-            }
+        guard let dock, let output else {
+            finishRelease(next)
+            return
         }
+        output.stop()
+        await restore(to: next) {
+            try await dock.restore()
+            if dock.usbID == G5Dock.connectedID() { try output.restorePosition() }
+        }
+    }
+
+    func restore(to target: G5State, using apply: @escaping @MainActor () async throws -> Void) async {
+        pendingRestore = (target, apply)
+        await retryRestore()
+        // One automatic retry for a transient error. After that wait for Retry, wake, or a screen change.
+        if pendingRestore != nil { recheck = true }
+    }
+
+    func retryRestore() async {
+        guard let pendingRestore else { return }
+        do {
+            try await pendingRestore.apply()
+        } catch {
+            // Keep the original dock and position available to both Retry and synchronous quit.
+            log.error("G5 rollback: \(error.localizedDescription, privacy: .public)")
+            state = .failed("Couldn’t restore the original display. \(error.localizedDescription)")
+            return
+        }
+        self.pendingRestore = nil
+        finishRelease(pendingRestore.target)
+    }
+
+    private func finishRelease(_ next: G5State) {
         output = nil
         state = next
         // After failure, remember which USB connection failed until retry or reconnect.
