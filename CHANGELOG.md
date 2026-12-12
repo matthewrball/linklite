@@ -4,6 +4,8 @@ All notable changes to LinkLite are documented here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.3.20] - 2026-12-12
+
 ### Added (experimental)
 
 - Elgato Prompter XL support. The Prompter XL is a DisplayLink Firefly monitor rather than a dock, and it takes pixels as memory-mapped strip lists rather than the stream other docks use. The picture is mirrored left to right for the prompter glass (`LINKLITE_FIREFLY_MIRROR=0` turns that off). Tested on one Prompter XL: the desktop, text and window drags display correctly, but motion is slower than under DisplayLink Manager.
@@ -202,6 +204,7 @@ First tester build, released as **DisplayLink Lite**.
 - A still screen stays clean, with no stale boxes or flickering patches: changed areas get a follow-up pass once the screen settles, and frames cycle through all three of the dock's buffers.
 - Heavy motion (for example App Exposé on two 4K monitors) does not reset the dock: video across both monitors is held to 100 MB/s.
 
+[0.3.20]: https://github.com/matthewrball/linklite/compare/v0.3.19...v0.3.20
 [0.3.19]: https://github.com/matthewrball/linklite/compare/v0.3.18...v0.3.19
 [0.3.18]: https://github.com/matthewrball/linklite/compare/v0.3.17...v0.3.18
 [0.3.17]: https://github.com/matthewrball/linklite/compare/v0.3.15...v0.3.17
