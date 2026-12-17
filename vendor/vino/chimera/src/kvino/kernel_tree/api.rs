@@ -793,6 +793,53 @@ pub fn encode_strip(
     Ok(video::haar::colour_strip_at(dock.geometry(), sx, sy, &mut px)?.into_vec())
 }
 
+/// Firefly motion pass. Keep the average colour of each block and strong
+/// edges, but discard small AC coefficients before the ordinary entropy coder.
+/// The sink still uses the same quantiser table and bitstream syntax.
+pub(crate) fn motion_strip(
+    dock: DockProfile, width: usize, rgb: &[u8], sx: usize, sy: usize,
+) -> Result<Vec<u8>> {
+    let mut px = RgbRows { ten_bit: dock.ten_bit, width, rgb };
+    let mut blocks = video::haar::colour_strip_blocks(dock.geometry(), sx, sy, &mut px)?;
+    for block in blocks.iter_mut() {
+        block.ly = trim_ac(&mut block.qy, 18);
+        block.lcr = trim_ac(&mut block.qcr, 6);
+        block.lcb = trim_ac(&mut block.qcb, 6);
+    }
+    let encode = |blocks: &[video::haar::ColourBlock]| {
+        video::haar::colour_strip(dock.geometry(), blocks, sx as u16, sy as u16)
+    };
+    let mut body = encode(&blocks)?;
+    if body.len() > crate::firefly::MAX_STRIP_BODY {
+        // Pathological noise can make even the compact surface larger than
+        // RAM. Remove the finest bands first, preserving DC and position.
+        for keep in [16, 4, 1] {
+            for block in blocks.iter_mut() {
+                block.qy[keep..].fill(0);
+                block.qcb[keep..].fill(0);
+                block.qcr[keep..].fill(0);
+                block.ly = trim_ac(&mut block.qy, 0);
+                block.lcb = trim_ac(&mut block.qcb, 0);
+                block.lcr = trim_ac(&mut block.qcr, 0);
+            }
+            body = encode(&blocks)?;
+            if body.len() <= crate::firefly::MAX_STRIP_BODY {
+                break;
+            }
+        }
+    }
+    Ok(body.into_vec())
+}
+
+fn trim_ac(plane: &mut [i32; 64], threshold: i32) -> usize {
+    // The first four coefficients describe an 8x8 block at its coarsest
+    // scale. Preserve those gradients, particularly on faces and small type.
+    for q in &mut plane[4..] {
+        *q = if q.abs() <= threshold { 0 } else { *q };
+    }
+    plane.iter().rposition(|&q| q != 0).unwrap_or(0)
+}
+
 /// `video::haar::frame_records` -- frame encoded strip bodies into video records.
 ///
 /// The generic interlaced order, on every dock and for every frame.

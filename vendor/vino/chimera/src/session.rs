@@ -29,8 +29,8 @@ const PERHEAD_PUSH_WAIT: Duration = Duration::from_millis(480);
 const EP84_DRAIN_READS: usize = 16;
 const SET_INTERFACE: u8 = 0x0b;
 const GET_DESCRIPTOR: u8 = 0x06;
-/// Shortest gap between Firefly kicks (about 30 a second); see `ControlSession::firefly_present`.
-const FIREFLY_MIN_KICK: Duration = Duration::from_millis(33);
+/// Shortest gap between Firefly kicks (one 60 Hz refresh); see `ControlSession::firefly_present`.
+const FIREFLY_MIN_KICK: Duration = Duration::from_micros(16_667);
 
 const STREAM_OPEN: [u8; 64] = [
     0x00, 0x00, 0x1c, 0x00, 0x02, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -76,6 +76,24 @@ pub struct PresentTiming {
     pub coarse_fallback: bool,
 }
 
+/// Reverse whole RGB888 pixels. Fixed-size chunks let LLVM vectorize the
+/// channel shuffle; keep the allocation across frames and split rows across cores.
+fn mirror_rgb(out: &mut Vec<u8>, rgb: &[u8], width: usize, height: usize) -> Result<(), String> {
+    if width.checked_mul(height).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) || width == 0 {
+        return Err(format!("{} bytes is not a {width}x{height} RGB surface", rgb.len()));
+    }
+    out.resize(rgb.len(), 0);
+    let row = width * 3;
+    let mut rows: Vec<_> = out.chunks_exact_mut(row).collect();
+    crate::pool::for_each_mut(&mut rows, crate::pool::STREAMING_THREADS, |i, dst| {
+        let src = &rgb[i * row..(i + 1) * row];
+        for (s, d) in src.chunks_exact(3).rev().zip(dst.chunks_exact_mut(3)) {
+            d.copy_from_slice(s);
+        }
+    });
+    Ok(())
+}
+
 /// One authenticated userspace control session.
 pub struct ControlSession {
     dock: Dock,
@@ -85,6 +103,7 @@ pub struct ControlSession {
     /// Mirror the surface left to right. A prompter is read through beam-splitter glass, which
     /// mirrors it, so a Firefly gets it pre-mirrored; `LINKLITE_FIREFLY_MIRROR=0` shows it as is.
     firefly_mirror: bool,
+    mirror_buffer: Vec<u8>,
     keys: SessionKeys,
     wire_seq: u32,
     inner_counter: u16,
@@ -118,6 +137,9 @@ pub struct ControlSession {
     firefly_memory: crate::firefly::Memory,
     /// Whether a frame went out since the last settle refresh.
     firefly_refresh_owed: bool,
+    /// A quiet desktop gets a full-quality pass after a compact burst.
+    firefly_refine: bool,
+    firefly_motion: bool,
     frame_seq: [u32; MAX_CONNECTORS],
     /// Per-head content shadow and retransmit ledger; see [`crate::scanout`].
     scanout: [crate::scanout::HeadScanout; MAX_CONNECTORS],
@@ -175,6 +197,7 @@ impl ControlSession {
         }
         Ok(Self {
             dock,
+            mirror_buffer: Vec::new(),
             firefly_mirror: profile.is_firefly()
                 && std::env::var("LINKLITE_FIREFLY_MIRROR").map_or(true, |v| v != "0"),
             profile,
@@ -191,6 +214,8 @@ impl ControlSession {
             firefly_last_kick: None,
             firefly_memory: crate::firefly::Memory::new(),
             firefly_refresh_owed: false,
+            firefly_refine: false,
+            firefly_motion: false,
             frame_seq: [0; MAX_CONNECTORS],
             scanout: core::array::from_fn(|_| crate::scanout::HeadScanout::new(profile)),
             cursor_shot: core::array::from_fn(|_| None),
@@ -285,6 +310,11 @@ impl ControlSession {
     /// Owe `head`'s recently changed strips another round to every dock buffer; see
     /// [`crate::scanout::HeadScanout::settle`]. Returns whether anything is now owed.
     pub fn settle(&mut self, head: u8) -> bool {
+        if self.firefly_motion && head == 0 {
+            self.firefly_refine = true;
+            self.scanout[0].owe_keyframe();
+            return true;
+        }
         self.scanout
             .get_mut(usize::from(head))
             .is_some_and(crate::scanout::HeadScanout::settle)
@@ -641,21 +671,10 @@ impl ControlSession {
         }
         // A prompter is read through its beam-splitter glass, which mirrors left and right, so a
         // Firefly gets the surface pre-mirrored (`LINKLITE_FIREFLY_MIRROR=0` to show it as is).
-        let mirrored;
+        let started = Instant::now();
         let mirrored_dirty: Vec<(usize, usize, usize, usize)>;
         let (rgb, dirty) = if self.firefly_mirror && width > 0 && height > 0 {
-            let bpp = rgb.len() / (width * height);
-            if bpp == 0 || rgb.len() != width * height * bpp {
-                return Err(format!("{} bytes is not a {width}x{height} surface", rgb.len()));
-            }
-            let row = width * bpp;
-            let mut out = vec![0u8; rgb.len()];
-            for (src, dst) in rgb.chunks_exact(row).zip(out.chunks_exact_mut(row)) {
-                for (s, d) in src.chunks_exact(bpp).zip(dst.chunks_exact_mut(bpp).rev()) {
-                    d.copy_from_slice(s);
-                }
-            }
-            mirrored = out;
+            mirror_rgb(&mut self.mirror_buffer, rgb, width, height)?;
             mirrored_dirty = dirty
                 .unwrap_or(&[])
                 .iter()
@@ -663,38 +682,48 @@ impl ControlSession {
                     (width - x1.min(width), y0, width - x0.min(width), y1)
                 })
                 .collect();
-            (mirrored.as_slice(), dirty.map(|_| mirrored_dirty.as_slice()))
+            (self.mirror_buffer.as_slice(), dirty.map(|_| mirrored_dirty.as_slice()))
         } else {
             (rgb, dirty)
         };
         self.last_present = PresentTiming::default();
-        let started = Instant::now();
         let plan = self.scanout[head_index].plan_dirty(width, height, rgb, dirty);
         let planned = Instant::now();
         self.last_present.plan = planned - started;
+        if self.firefly_native() {
+            // Switch only under pressure. Keep the same quality through a burst
+            // to avoid flickering between two renditions of almost identical pixels.
+            if self.firefly_refine {
+                self.firefly_motion = false;
+                self.firefly_refine = false;
+            } else if matches!(plan, crate::scanout::Plan::Damage(_))
+                && (self.firefly_memory.has_pending() || self.scanout[head_index].last_plan_coarse())
+            {
+                self.firefly_motion = true;
+            }
+            let items = self.scanout[head_index].firefly_items(&plan, rgb, self.firefly_motion)
+                .map_err(build_error("Firefly strip"))?;
+            self.last_present.encode = planned.elapsed();
+            let sent = if plan != crate::scanout::Plan::Idle || self.firefly_memory.has_pending() {
+                self.firefly_present(head, items)?
+            } else { 0 };
+            self.scanout[head_index].presented(&plan);
+            let polling = Instant::now();
+            self.poll_status()?;
+            self.last_present.poll = polling.elapsed();
+            return Ok(sent);
+        }
         self.last_present.coarse_fallback =
             plan != crate::scanout::Plan::Keyframe && self.scanout[head_index].last_plan_coarse();
         let encoded = self.scanout[head_index].encode(&plan, rgb, head);
         let mut mark = Instant::now();
         self.last_present.encode = mark - planned;
         let Some(frame) = encoded.map_err(build_error("video frame"))? else {
-            if self.firefly_native() && self.firefly_memory.has_pending() {
-                let sent = self.firefly_present(head, &[])?;
-                self.poll_status()?;
-                return Ok(sent);
-            }
             // Nothing moved and nothing is owed. DLM puts zero bytes on the wire here.
             self.poll_status()?;
             self.last_present.poll = mark.elapsed();
             return Ok(0);
         };
-        if self.firefly_native() {
-            let sent = self.firefly_present(head, &frame.records)?;
-            self.scanout[head_index].presented(&plan);
-            self.poll_status()?;
-            return Ok(sent);
-        }
-
         // Each presentation carries the same image with a freshly advanced trailer, whose phase
         // (`seq % dock_buffers`) is how the dock steps to the next buffer.
         let sequence = self.frame_seq[head_index];
@@ -1018,6 +1047,9 @@ impl ControlSession {
             self.send_plain_video(head, &record)?;
         }
         self.firefly_frames = 0;
+        self.firefly_motion = false;
+        self.firefly_refine = false;
+        self.firefly_refresh_owed = false;
         self.firefly_strips.clear();
         self.firefly_memory = crate::firefly::Memory::new();
         Ok(())
@@ -1025,15 +1057,16 @@ impl ControlSession {
 
     /// Draw one encoded frame on a Firefly: upload the strips that changed into free device
     /// memory and kick a list of every strip on the panel ([`crate::firefly::Memory`]).
-    fn firefly_present(&mut self, head: u8, records: &[Vec<u8>]) -> Result<usize, String> {
+    fn firefly_present(&mut self, head: u8, items: Vec<Vec<u8>>) -> Result<usize, String> {
+        let packing = Instant::now();
         let (key, nonce) = self
             .video_key(usize::from(head))
             .ok_or_else(|| format!("invalid Vino head {head}"))?;
-        let mut fresh: Vec<((u16, u16), Vec<u8>)> = Vec::new();
-        for item in crate::firefly::items_from_ella(records) {
+        let mut fresh = Vec::with_capacity(items.len());
+        for item in items {
             if let Some(at) = crate::firefly::strip_position(&item) {
                 if self.firefly_strips.get(&at) != Some(&item) {
-                    fresh.push((at, item.clone()));
+                    fresh.push(at);
                     self.firefly_strips.insert(at, item);
                 }
             }
@@ -1070,16 +1103,18 @@ impl ControlSession {
             transfers.push(chunk);
         }
         let sent = transfers.iter().map(Vec::len).sum();
-        // Kicks at least FIREFLY_MIN_KICK apart: the device decodes a full list per kick, and
-        // the panel stayed steadiest at this pace on the Prompter XL.
+        self.last_present.pack = packing.elapsed();
+        // Space starts of transfers. Charging USB time again lowers the effective rate.
         if let Some(last) = self.firefly_last_kick {
             let since = last.elapsed();
             if since < FIREFLY_MIN_KICK {
                 std::thread::sleep(FIREFLY_MIN_KICK - since);
             }
         }
+        let sending = Instant::now();
         self.submit_video(head, &transfers)?;
-        self.firefly_last_kick = Some(Instant::now());
+        self.last_present.usb = sending.elapsed();
+        self.firefly_last_kick = Some(sending);
         if self.firefly_frames == 0 {
             // DLM closes the sink bracket (2f = 0) right after the first frame of a stream, about
             // 70 ms after it; the Prompter keeps its panel dark until it does.
@@ -1884,6 +1919,16 @@ fn prefix_frame(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mirror_is_row_local_and_reusable() {
+        let mut buf = Vec::new();
+        super::mirror_rgb(&mut buf, &(0..18).collect::<Vec<_>>(), 3, 2).unwrap();
+        assert_eq!(buf, [6,7,8,3,4,5,0,1,2,15,16,17,12,13,14,9,10,11]);
+        super::mirror_rgb(&mut buf, &[4,5,6], 1, 1).unwrap();
+        assert_eq!(buf, [4,5,6]);
+        assert!(super::mirror_rgb(&mut buf, &[0; 5], 2, 1).is_err());
+    }
+
     use super::*;
 
     #[test]
