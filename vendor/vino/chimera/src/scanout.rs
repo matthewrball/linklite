@@ -195,6 +195,31 @@ impl HeadScanout {
         if rects.is_empty() { Plan::Idle } else { Plan::Damage(rects) }
     }
 
+    /// Firefly addresses individual strips, so consume the exact change mask even
+    /// when the rectangle list would overflow. The session retains the latest
+    /// encoded item until it reaches device memory, including across repaints.
+    pub(crate) fn firefly_items(&self, plan: &Plan, rgb: &[u8], motion: bool) -> Result<Vec<Vec<u8>>, crate::kshim::Error> {
+        let (w, h) = self.dock.strip_dims();
+        let cols = self.w_pad / w;
+        let mut work: Vec<_> = self.pending.iter().enumerate()
+            .filter(|&(i, hash)| *plan == Plan::Keyframe || *hash != self.hashes[i])
+            .map(|(i, _)| (i, None)).collect();
+        par_for_each_mut(&mut work, crate::pool::threads(), |_, (i, slot)| {
+            let (x, y) = (*i % cols * w, *i / cols * h);
+            *slot = Some((|| {
+                if !motion {
+                    let body = kvino::encode_strip(self.dock, self.w_pad, rgb, x, y)?;
+                    if body.len() <= crate::firefly::MAX_STRIP_BODY {
+                        return crate::firefly::strip_item(&body);
+                    }
+                }
+                let body = kvino::motion_strip(self.dock, self.w_pad, rgb, x, y)?;
+                crate::firefly::strip_item(&body)
+            })());
+        });
+        work.into_iter().map(|(_, item)| item.expect("strip encoded")).collect()
+    }
+
     /// Encode the strips `plan` selects into EP08 records, reusing bodies that are still current.
     ///
     /// `rgb` must be the surface [`HeadScanout::plan`] was called with. Returns `None` when the
@@ -483,6 +508,59 @@ fn coarse_owed_rects(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn firefly_motion_preserves_flat_colours_and_bounds_noise() {
+        let dock = crate::kvino::DockProfile::named("firefly").unwrap();
+        let mut head = super::HeadScanout::new(dock);
+        let mut rgb = vec![123u8; 64 * 16 * 3];
+        let plan = head.plan(64, 16, &rgb);
+        assert_eq!(head.firefly_items(&plan, &rgb, false).unwrap(),
+                   head.firefly_items(&plan, &rgb, true).unwrap());
+        let mut seed = 123u32;
+        for pixel in &mut rgb {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *pixel = (seed >> 24) as u8;
+        }
+        let plan = head.plan(64, 16, &rgb);
+        for motion in [false, true] {
+            let item = head.firefly_items(&plan, &rgb, motion).unwrap().remove(0);
+            assert!(item.len() <= 1280);
+            assert_eq!(item.len() % 4, 0);
+            assert_eq!(crate::firefly::strip_position(&item), Some((0, 0)));
+        }
+    }
+
+    #[test]
+    fn direct_firefly_items_match_ella_even_for_scattered_motion() {
+        let dock = crate::kvino::DockProfile::named("firefly").unwrap();
+        let mut head = super::HeadScanout::new(dock);
+        let (w,h) = (1920, 256);
+        let mut rgb = vec![0; w*h*3];
+        for pass in 0..3 {
+            if pass == 1 {
+                for i in (0..480).filter(|i| (i + i/30) % 2 == 0) {
+                    let at = ((i / 30)*16*w + i%30*64)*3;
+                    rgb[at..at+120].fill(255);
+                }
+            }
+            let plan = head.plan(w,h,&rgb);
+            let mut items = head.firefly_items(&plan, &rgb, false).unwrap();
+            assert_eq!(items.len(), [480,240,0][pass]);
+            if pass < 2 {
+                let legacy = head.encode(&plan, &rgb, 0).unwrap().unwrap();
+                let mut expected = crate::firefly::items_from_ella(&legacy.records);
+                expected.retain(|item| {
+                    let (y,x) = crate::firefly::strip_position(item).unwrap();
+                    pass == 0 || (y/16+x/64)%2 == 0
+                });
+                expected.sort();
+                items.sort();
+                assert_eq!(items, expected);
+            }
+            head.presented(&plan);
+        }
+    }
+
     use super::*;
 
     fn surface(w: usize, h: usize, fill: u8) -> Vec<u8> {
