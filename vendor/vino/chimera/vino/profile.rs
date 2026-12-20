@@ -791,7 +791,7 @@ pub(crate) static PROFILE_FIREFLY: DockProfile = DockProfile {
 };
 /// Dell D6000 and other Ridge-platform docks.
 pub(crate) static PROFILE_RIDGE: DockProfile = DockProfile {
-    name: "Dell D6000 (Ridge, DL-6xxx)",
+    name: "Ridge (DL-6xxx)",
     topology: Topology {
         video_endpoints: [0x08, 0x0b, 0x08, 0x0b],
         video_on_ctrl_pipe: false,

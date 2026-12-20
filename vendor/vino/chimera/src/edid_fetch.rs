@@ -117,6 +117,7 @@ pub fn fetch_edid(
 ) -> Result<Vec<u8>, FetchError> {
     let mut edid: Option<Vec<u8>> = None;
     let mut ready = false;
+    let port = profile.edid_port(head);
 
     // A block that arrives before the dock reports its downstream read complete can describe the
     // dock's own bridge rather than the monitor (on Ridge, a synthesised `NVT` NOVATEK 1920x1080
@@ -149,18 +150,25 @@ pub fn fetch_edid(
         println!("  chimera-edid: early round {round}");
         for _ in 0..2 {
             send_message(dock, ks, riv, wire_seq, inner_counter, 0x15, |counter| {
-                kvino::get_edid_req_sub(counter, 0x20, head)
+                kvino::get_edid_req_sub(counter, 0x20, port)
             })?;
             ready |= drain_once(dock, ks, riv, &mut edid)?;
             std::thread::sleep(STEP_DELAY);
         }
         send_message(dock, ks, riv, wire_seq, inner_counter, 0x16, |counter| {
-            kvino::edid_readiness_kick(counter, head)
+            kvino::edid_readiness_kick(counter, port)
         })?;
         ready |= drain_once(dock, ks, riv, &mut edid)?;
         std::thread::sleep(STEP_DELAY);
+        if port != head {
+            // Re-select the physical reader after starting it, before the first fetch.
+            send_message(dock, ks, riv, wire_seq, inner_counter, 0x15, |counter| {
+                kvino::get_edid_req_sub(counter, 0x20, port)
+            })?;
+            ready |= drain_once(dock, ks, riv, &mut edid)?;
+        }
         send_message(dock, ks, riv, wire_seq, inner_counter, 0x15, |counter| {
-            kvino::get_edid_req(counter, head)
+            kvino::get_edid_req(counter, port)
         })?;
         ready |= drain_once(dock, ks, riv, &mut edid)?;
         if settled!() {
@@ -176,7 +184,7 @@ pub fn fetch_edid(
     // during the early fetch.
     for _ in 0..2 {
         send_message(dock, ks, riv, wire_seq, inner_counter, 0x16, |counter| {
-            kvino::edid_engage_req(counter, head)
+            profile.engage_port(counter, head)
         })?;
         ready |= drain_once(dock, ks, riv, &mut edid)?;
         std::thread::sleep(STEP_DELAY);
@@ -194,7 +202,7 @@ pub fn fetch_edid(
             ready |= drain_once(dock, ks, riv, &mut edid)?;
             if i % POLL_PROBE_EVERY == POLL_PROBE_EVERY - 1 {
                 send_message(dock, ks, riv, wire_seq, inner_counter, 0x15, |counter| {
-                    kvino::get_edid_req_sub(counter, 0x20, head)
+                    kvino::get_edid_req_sub(counter, 0x20, port)
                 })?;
                 ready |= drain_once(dock, ks, riv, &mut edid)?;
             }
@@ -206,7 +214,7 @@ pub fn fetch_edid(
                 break;
             }
             send_message(dock, ks, riv, wire_seq, inner_counter, 0x15, |counter| {
-                kvino::get_edid_req(counter, head)
+                kvino::get_edid_req(counter, port)
             })?;
             let _ = drain_once(dock, ks, riv, &mut edid)?;
             std::thread::sleep(POLL_DELAY);
@@ -214,7 +222,7 @@ pub fn fetch_edid(
     }
 
     send_message(dock, ks, riv, wire_seq, inner_counter, 0x15, |counter| {
-        kvino::post_edid_query(counter, head)
+        kvino::post_edid_query(counter, port)
     })?;
     ready |= drain_once(dock, ks, riv, &mut edid)?;
 

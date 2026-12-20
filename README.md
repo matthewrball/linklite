@@ -141,6 +141,7 @@ The tradeoff: DisplayLink Manager compresses video on the GPU; LinkLite compress
 | | Status |
 |---|---|
 | Humanscale M/Connect 2 (DL-6xxx "Ridge") | Historically tested with two 4K60 monitors; v0.3.7+ hardware requalification pending |
+| [Belkin INC007](docs/DEVELOPMENT.md#belkin-inc007) (`17e9:6000`, Ridge 12.4.24) | Tested on an M2 Max: HDMI Dell S2417DG at 2560×1440 and DisplayPort Dell U2412M at 1920×1200, both at 60 Hz |
 | [HP USB-C Dock G5](#hp-usb-c-dock-g5-monitors-mirroring-on-mac) (VMM5323 05.05.005) | Experimental: two HP VH240a monitors, independent 1080p60 desktops |
 | [Dell WD19 and Lenovo ThinkPad 40AN](#dell-wd19-and-lenovo-thinkpad-40an-on-mac) | Experimental: specific firmware and port pairs only, not hardware-tested |
 | [Other DisplayPort MST docks](#other-mst-docks-and-monitors-on-mac) | Experimental, opt-in: requires an existing 3840 × 1080 hardware split across two monitors |

@@ -1082,10 +1082,20 @@ fn attach(
         ));
         return Ok(false);
     }
+    // Reject missing timings before activate_mode builds a stream prefix or asks
+    // for a dock-wide modeset. Transport failures still need session recovery.
+    let timing = monitor.preferred;
+    if !session.profile().supports_mode(timing.width, timing.height, timing.refresh_hz) {
+        report(format!(
+            "Connector {}: no timing profile for {}x{}@{} Hz",
+            head + 1, timing.width, timing.height, timing.refresh_hz
+        ));
+        return Ok(false);
+    }
     let mode = Mode {
-        width: monitor.preferred.width as usize,
-        height: monitor.preferred.height as usize,
-        refresh_hz: monitor.preferred.refresh_hz,
+        width: timing.width as usize,
+        height: timing.height as usize,
+        refresh_hz: timing.refresh_hz,
     };
     if !session.activate_mode(head, mode.width, mode.height, mode.refresh_hz)? {
         // Only a dock that reconfigures whole declines a single connector; program them together.

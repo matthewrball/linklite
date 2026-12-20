@@ -181,6 +181,22 @@ mod tests {
     }
 
     #[test]
+    fn wuxga_reduced_blanking_rounds_to_the_ridge_desktop_mode() {
+        // Synthetic 1920x1200 DMT 0x44 detailed timing, 154 MHz / (2080 × 1235).
+        let mut e = sample();
+        e[54..72].copy_from_slice(&[
+            0x28, 0x3c, 0x80, 0xa0, 0x70, 0xb0, 0x23, 0x40, 0x30,
+            0x20, 0x36, 0, 0, 0, 0, 0, 0, 0x1a,
+        ]);
+        e[127] = 0u8.wrapping_sub(e[..127].iter().fold(0u8, |s, b| s.wrapping_add(*b)));
+        let t = parse(&e).unwrap().preferred;
+        assert_eq!(t, Timing { width: 1920, height: 1200, refresh_hz: 60, pixel_clock_khz: 154_000 });
+        assert!(acceptable_desktop_mode(&t));
+        let ridge = vino_chimera::kvino::DockProfile::named("ridge").unwrap();
+        assert!(ridge.supports_mode(t.width, t.height, t.refresh_hz));
+    }
+
+    #[test]
     fn parses_identity_and_preferred_timing() {
         let monitor = parse(&sample()).unwrap();
         assert_eq!(monitor.manufacturer, "HPN");

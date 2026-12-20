@@ -156,7 +156,9 @@ impl ControlSession {
             })
         })
         .map_err(|e| format!("open DisplayLink dock: {e}"))?;
-        let profile = placed.expect("a placed device carries its profile");
+        let profile = placed
+            .expect("a placed device carries its profile")
+            .with_board(|pid, name| dock.matches_product(pid, name));
         // Drive the link as deep as the dock can carry. The depth reaches the dock through the
         // set-mode, the decoder configuration and the codec's escape ceilings, and this is the one
         // place that decides it so those three cannot disagree.
@@ -225,23 +227,23 @@ impl ControlSession {
 
     /// Probe whether a monitor is attached to one downstream head.
     ///
-    /// Presence is bit `0x1000` of the reply's status word (inner byte 23 bit 4): `05 11 27 00` for
+    /// By default presence is bit `0x1000` of the reply's status word (inner byte 23 bit 4): `05 11 27 00` for
     /// an occupied connector, `05 01 <20|21|60|61> 00` for an empty one. **Which handler answered
     /// says nothing about it** -- the dock replies `id=0x44` either way, and reading presence from
     /// the id reports every head as connected.
     pub fn probe_head_present(&mut self, head: u8) -> Result<Option<bool>, String> {
         let request_counter = self.inner_counter;
-        let message = kvino::get_edid_req_sub(self.inner_counter, 0x20, head)
+        let message = kvino::get_edid_req_sub(self.inner_counter, 0x20, self.profile.edid_port(head))
             .map_err(build_error("monitor presence probe"))?;
         let Some(reply) = self.send_control_echoing(0x15, &message, request_counter)? else {
             return Ok(None);
         };
-        let Some((_, status, _)) =
+        let Some((id, status, _)) =
             kvino::probe_reply_status(&self.keys.control_key, &self.keys.control_nonce, &reply)
         else {
             return Ok(None);
         };
-        Ok(Some(status & 0x0000_1000 != 0))
+        Ok(Some(self.profile.port_present(id, status)))
     }
 
     /// Send the steady-state heartbeat and reap its paired reply.

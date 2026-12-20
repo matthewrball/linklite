@@ -273,6 +273,7 @@ pub use firmware::Family;
 #[derive(Clone, Copy)]
 pub struct DockProfile {
     profile: &'static profile::DockProfile,
+    belkin_inc007: bool,
     /// Whether the frames being built are the ones that open a stream; see
     /// [`DockProfile::opening`].
     opening: bool,
@@ -289,9 +290,45 @@ impl DockProfile {
     pub fn for_family(family: Family) -> Option<Self> {
         profile::for_family(family).map(|profile| Self {
             profile,
+            belkin_inc007: false,
             ten_bit: false,
             opening: false,
         })
+    }
+
+    /// Apply board routing only after normal family placement. PID 6000 alone
+    /// does not identify the Belkin or authorize a fallback to Ridge.
+    pub(crate) fn with_board(mut self, matches: impl FnOnce(u16, &str) -> bool) -> Self {
+        self.belkin_inc007 = core::ptr::eq(self.profile, &profile::PROFILE_RIDGE)
+            && matches(0x6000, "Belkin USB-C Dock");
+        self
+    }
+
+    /// INC007 HDMI and DP on the measured pair use reader selectors 1 and 2.
+    /// The video pipes, mode, cursor and second sink-state byte remain 0 and 1.
+    pub(crate) fn edid_port(self, head: u8) -> u8 {
+        match (self.belkin_inc007, head) {
+            (true, 0) => 1,
+            (true, 1) => 2,
+            _ => head,
+        }
+    }
+
+    pub(crate) fn engage_port(self, counter: u16, head: u8) -> Result<Vec<u8>> {
+        if self.belkin_inc007 {
+            return Ok(cp::edid_sink_state(counter, self.edid_port(head), head)?.into_vec());
+        }
+        edid_engage_req(counter, head)
+    }
+
+    pub(crate) fn port_present(self, id: u16, status: u32) -> bool {
+        // INC007 firmware 12.4.24: connected HDMI/DP report 63/61 before
+        // reader startup and 27 afterwards; idle ports report 60 or 20.
+        // A positive probe still requires a valid EDID before mode setting.
+        if self.belkin_inc007 {
+            return id == 0x44 && status & 0x0001_0000 != 0;
+        }
+        status & 0x0000_1000 != 0
     }
 
     /// The same dock, for the frames that open a stream.
@@ -356,6 +393,7 @@ impl DockProfile {
     pub fn for_product(product: u16) -> Option<Self> {
         profile::for_product(product).map(|profile| Self {
             profile,
+            belkin_inc007: false,
             ten_bit: false,
             opening: false,
         })
@@ -383,7 +421,16 @@ impl DockProfile {
 
     /// Human name, logged so an unfamiliar unit identifies itself.
     pub fn name(&self) -> &'static str {
-        self.profile.name
+        if self.belkin_inc007 {
+            "Belkin USB-C Dock INC007 (Ridge, DL-6xxx)"
+        } else {
+            self.profile.name
+        }
+    }
+
+    /// Check the same timing table used by set_mode_profile before opening a stream.
+    pub fn supports_mode(&self, width: u32, height: u32, refresh_hz: u32) -> bool {
+        display_mode(*self, width, height, refresh_hz).is_some()
     }
 
     /// Number of downstream connectors the dock answers a presence probe for. This is not the
@@ -532,7 +579,7 @@ impl DockProfile {
     /// A dock that does not expect them is left every later inner counter and AES block out of
     /// step by sending them.
     pub fn dock_wide_init(&self) -> bool {
-        self.profile.protocol.dock_wide_init
+        self.belkin_inc007 || self.profile.protocol.dock_wide_init
     }
 
     /// Whether one EDID handler is shared between this dock's connectors.
@@ -862,15 +909,13 @@ const CTA_SYNC: u32 = 1 | 4;
 /// Sync polarity of the CVT-RB timings above: horizontal high, vertical low.
 const CVT_RB_SYNC: u32 = 1 | 8;
 
-pub fn set_mode_profile(
+fn display_mode(
     dock: DockProfile,
-    counter: u16,
-    head: u8,
-    width: u16,
-    height: u16,
-    refresh_hz: u16,
-) -> Result<Vec<u8>> {
-    let raw = match (width, height, refresh_hz) {
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+) -> Option<bindings::drm_display_mode> {
+    Some(match (width, height, refresh_hz) {
         (1920, 1080, 60) if dock.profile.is_firefly() => bindings::drm_display_mode {
             clock: 152_600,
             hdisplay: 1920,
@@ -907,6 +952,21 @@ pub fn set_mode_profile(
             vtotal: 1125,
             flags: CTA_SYNC,
         },
+        // VESA DMT 0x44, 1920x1200 CVT-RB (59.95 Hz), e.g. Dell U2412M.
+        (1920, 1200, 60) if core::ptr::eq(dock.profile, &profile::PROFILE_RIDGE) => {
+            bindings::drm_display_mode {
+                clock: 154_000,
+                hdisplay: 1920,
+                hsync_start: 1968,
+                hsync_end: 2000,
+                htotal: 2080,
+                vdisplay: 1200,
+                vsync_start: 1203,
+                vsync_end: 1209,
+                vtotal: 1235,
+                flags: CVT_RB_SYNC,
+            }
+        }
         (2560, 1440, 60 | 120) => bindings::drm_display_mode {
             clock: if refresh_hz == 60 { 241_500 } else { 497_750 },
             hdisplay: 2560,
@@ -931,8 +991,20 @@ pub fn set_mode_profile(
             vtotal: 2222,
             flags: CVT_RB_SYNC,
         },
-        _ => return Err(kernel::error::code::EOPNOTSUPP),
-    };
+        _ => return None,
+    })
+}
+
+pub fn set_mode_profile(
+    dock: DockProfile,
+    counter: u16,
+    head: u8,
+    width: u16,
+    height: u16,
+    refresh_hz: u16,
+) -> Result<Vec<u8>> {
+    let raw = display_mode(dock, width.into(), height.into(), refresh_hz.into())
+        .ok_or(kernel::error::code::EOPNOTSUPP)?;
     let mode = kernel::drm::kms::modes::DisplayMode(raw);
     let mut timing =
         cp::timing_from_drm_mode(&mode, &dock.profile.protocol.allocation, dock.ten_bit)?;
@@ -1479,11 +1551,80 @@ mod production_builders {
     }
 
     #[test]
+    #[cfg(feature = "live")]
+    fn belkin_inc007_identity_selects_two_ridge_outputs() {
+        // Configuration descriptor 0x40 from the 17e9:6000 Belkin USB-C Dock.
+        let id = vino_driver::Identity::parse(b"\x10\x40\x0c\x04\x18\x0a\x0b\x39RidgeDoc").unwrap();
+        assert_eq!(id.version, vino_driver::profile::Version(12, 4, 24));
+        let dock = DockProfile::for_family(id.family().unwrap().into())
+            .unwrap()
+            .with_board(|pid, name| pid == 0x6000 && name == "Belkin USB-C Dock");
+        assert!(dock.name().contains("INC007"));
+        assert!(dock.dock_wide_init());
+        assert_eq!(dock.connectors(), 2);
+        assert_eq!(&dock.video_endpoints()[..2], &[0x08, 0x0b]);
+        for (head, port) in [(0, 1), (1, 2)] {
+            assert_eq!(dock.edid_port(head), port);
+            assert_eq!(&dock.engage_port(0, head).unwrap()[22..24], &[port, head]);
+            assert_eq!(set_mode_profile(dock, 1, head, 1920, 1200, 60).unwrap()[22], head);
+        }
+        for status in [0x0063_0004, 0x0061_0005, 0x0027_1004, 0x0027_0005] {
+            assert!(dock.port_present(0x44, status));
+        }
+        for status in [0x0060_0003, 0x0020_0005, 0] {
+            assert!(!dock.port_present(0x44, status));
+        }
+        assert!(!dock.port_present(0x14, 0x0027_0005));
+        assert!(dock.supports_mode(2560, 1440, 60));
+        assert!(dock.supports_mode(1920, 1200, 60));
+        assert!(!dock.supports_mode(1920, 1200, 120));
+        assert!(DockProfile::for_product(0x6000).is_none());
+    }
+
+    #[test]
+    fn other_boards_keep_their_original_readers_and_presence_bit() {
+        for (family, pid, name) in [
+            (Family::Ridge, 0x6000, "Other Dock"),
+            (Family::Ridge, 0x600f, "Belkin USB-C Dock"),
+            (Family::Ella, 0x6000, "Belkin USB-C Dock"),
+        ] {
+            let original = DockProfile::for_family(family).unwrap();
+            let dock = original.with_board(|p, n| p == pid && n == name);
+            assert_eq!(dock.dock_wide_init(), original.dock_wide_init());
+            assert!(!dock.port_present(0x44, 0x0027_0005));
+            assert!(dock.port_present(0x44, 0x0027_1105));
+            for head in 0..dock.connectors() {
+                assert_eq!(dock.edid_port(head), head);
+                assert_eq!(&dock.engage_port(0, head).unwrap()[22..24], &[head, head]);
+            }
+        }
+    }
+
+    #[test]
+    fn ridge_wuxga_uses_reduced_blanking_on_either_connector() {
+        for head in [0, 1] {
+            let mode = set_mode_profile(ridge(), 1, head, 1920, 1200, 60).unwrap();
+            assert_eq!(mode[22], head);
+            let word = |offset: usize| u16::from_le_bytes([mode[offset], mode[offset + 1]]);
+            assert_eq!([word(26), word(28), word(30), word(32)], [1920, 160, 48, 32]);
+            assert_eq!([word(34), word(36), word(38), word(40)], [1200, 35, 3, 6]);
+            assert_eq!([word(42), word(44), word(66)], [0x0600, 60, 0x0800]);
+            assert_eq!(u32::from_le_bytes(mode[70..74].try_into().unwrap()), 15_400);
+        }
+        for family in [Family::Ella, Family::Firefly, Family::Navarro] {
+            let dock = DockProfile::for_family(family).unwrap();
+            assert!(!dock.supports_mode(1920, 1200, 60));
+            assert!(set_mode_profile(dock, 1, 0, 1920, 1200, 60).is_err());
+        }
+    }
+
+    #[test]
     fn every_advertised_mode_has_a_wire_profile() {
         for (width, height, refresh) in [
             (1280, 720, 60),
             (1920, 1080, 60),
             (1920, 1080, 120),
+            (1920, 1200, 60),
             (2560, 1440, 60),
             (2560, 1440, 120),
             (3840, 2160, 60),

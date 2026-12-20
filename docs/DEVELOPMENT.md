@@ -61,6 +61,19 @@ Success means one monitor exits standby, shows the expected frame, and the dock 
 
 Status 2026-11-03: **PASS**. Both heads lit at 3840x2160@60 with a solid test colour each, then with the desktop. Codec checked offline against Vino's decoder on a real screenshot: 49.7 dB PSNR, max error 8/255, no decode failures.
 
+#### Belkin INC007
+
+Tested 2026-12-20 on an M2 Max MacBook Pro running macOS 27.3. The DisplayLink function reported `17e9:6000`, `Belkin USB-C Dock`, `RidgeDoc` 12.4.24 and 5000 Mbps. The two verified outputs are:
+
+| Output | EDID reader | Video head / endpoint | Monitor | Native mode |
+| --- | --- | --- | --- | --- |
+| HDMI | 1 | 0 / `0x08` | Dell S2417DG | 2560×1440 at 60 Hz |
+| DisplayPort | 2 | 1 / `0x0b` | Dell U2412M | 1920×1200 at 60 Hz |
+
+Keep the built-in display available during setup. Quit DisplayLink Manager using its **Settings → Quit** button; its watchdog restarted it after an ordinary termination request. `swift run dlprobe --product 6000 --descriptors` checks the interface layout. With both apps closed, `cargo run --locked --release --manifest-path engine/Cargo.toml --bin dllite-probe` should report both monitors. During the first handoff the HDMI reader stayed unready until the HDMI cable was reconnected at the dock.
+
+Distinct solid colours, independent desktops at native 1× scale, moving test cards and the hardware pointer were verified on both screens. HDMI removal and reconnection restarted only the HDMI capture. The tester also reported normal operation after wake. Other port combinations, a third display, dual 4K and repeated sleep cycles remain unverified.
+
 ### Gate 4: macOS display pipeline
 
 Only after the hardware proof:

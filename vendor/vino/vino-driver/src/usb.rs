@@ -717,6 +717,16 @@ impl Dock {
         self.identity.as_ref()
     }
 
+    /// Some boards share a PID but wire their display connectors differently.
+    /// Only request the USB product string when the numeric ID matches.
+    pub fn matches_product(&self, product: u16, name: &str) -> bool {
+        let Ok(desc) = self.handle.device().device_descriptor() else {
+            return false;
+        };
+        desc.product_id() == product
+            && self.handle.read_product_string_ascii(&desc).is_ok_and(|s| s == name)
+    }
+
     /// How many connectors this device actually backs. Loops must use this, never [`MAX_HEADS`].
     pub fn connectors(&self) -> usize {
         usize::from(self.connectors)
