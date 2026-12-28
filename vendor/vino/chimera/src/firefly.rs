@@ -160,6 +160,24 @@ pub fn config_kick_record(items: &[u32]) -> Vec<u8> {
     raw_record(body)
 }
 
+/// Bound the footprint of a complete 2040-strip picture to 2,611,200
+/// bytes, leaving space for replacements, lists and bank alignment.
+pub(crate) const MAX_STRIP_BODY: usize = 1280 - 2;
+
+/// Firefly consumes the codec body directly with a length including word padding.
+/// Leave room for the eight-byte memory element header in one record.
+pub(crate) fn strip_item(body: &[u8]) -> Result<Vec<u8>, crate::kshim::Error> {
+    let len = (body.len() + 2).next_multiple_of(4);
+    if body.len() > MAX_STRIP_BODY || len + 8 > MAX_BODY {
+        return Err(crate::kshim::kernel::error::code::EOVERFLOW);
+    }
+    let mut item = Vec::with_capacity(len);
+    item.extend_from_slice(&((len - 2) as u16).to_le_bytes());
+    item.extend_from_slice(body);
+    item.resize(len, 0);
+    Ok(item)
+}
+
 /// Pull the strip items (`[u16 n][01 28 ...]`, length prefix included) out of Ella records.
 pub fn items_from_ella(records: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let stream: Vec<u8> = records.concat();
@@ -287,29 +305,148 @@ const LIST_SLOTS: [u32; 4] =
 /// How many recent lists the device may still be reading; nothing they name is overwritten.
 /// Four is a margin: how far the decoder can run behind the kicks has not been measured.
 const PROTECT_DEPTH: usize = 4;
-/// The two stretches of the strip log, `[start, end)`: after the low list slots, and after the
+/// The two strip data ranges, `[start, end)`: after the low list slots, and after the
 /// control block and the high list slots.
-const LOG: [(u32, u32); 2] = [
+const DATA_RANGES: [(u32, u32); 2] = [
     (DATA_OFFSET + LIST_SLOT, HALVES[0]),
     (HALVES[0] + DATA_OFFSET + LIST_SLOT, MEMORY_END),
 ];
 
-/// Where every strip lives in device memory, and the uploads and list that draw the next frame.
-///
-/// Once a stream runs, DLM uploads only the strips that changed and kicks a full list of every
-/// strip wherever it lives. Strip data here is a log: new strips go at the head, and live strips
-/// near the tail are copied forward ahead of need so the space behind them comes free. Nothing a
-/// recent list names is overwritten: writing under the decoder stalls EP 0x02.
+/// Index holes by both address (for coalescing) and size (for best fit).
+/// Split the two data regions at bank boundaries before the first allocation.
+/// An `active` remainder hole is carved in place during a frame's allocation burst to avoid
+/// repeated BTree remove/insert churn, and flushed back to the maps once the burst ends.
+#[derive(Default)]
+struct Holes {
+    by_addr: std::collections::BTreeMap<u32, u32>,
+    by_size: std::collections::BTreeSet<(u32, u32)>,
+    active: Option<(u32, u32)>,
+}
+
+impl Holes {
+    fn insert(&mut self, at: u32, n: u32) {
+        self.by_addr.insert(at, n);
+        self.by_size.insert((n, at));
+    }
+
+    fn remove(&mut self, at: u32, n: u32) {
+        self.by_addr.remove(&at);
+        self.by_size.remove(&(n, at));
+    }
+
+    fn flush(&mut self) {
+        if let Some((at, n)) = self.active.take() {
+            if n > 0 {
+                self.insert(at, n);
+            }
+        }
+    }
+
+    fn take(&mut self, n: u32) -> Option<u32> {
+        if let Some((act_at, act_size)) = self.active {
+            if act_size >= n {
+                // Only consult the tree if it could hold a strictly better fit than `active`.
+                let better = self
+                    .by_size
+                    .first()
+                    .is_some_and(|&(min_s, min_a)| (min_s, min_a) < (act_size, act_at))
+                    .then(|| self.by_size.range((n, 0)..(act_size, act_at)).next().copied())
+                    .flatten();
+                if let Some((size, at)) = better {
+                    self.remove(at, size);
+                    if size > n {
+                        // Keep the smaller remainder active, put the older active back.
+                        self.insert(act_at, act_size);
+                        self.active = Some((at + n, size - n));
+                    }
+                    return Some(at);
+                }
+                if act_size > n {
+                    self.active = Some((act_at + n, act_size - n));
+                } else {
+                    self.active = None;
+                }
+                return Some(act_at);
+            }
+        }
+        let &(size, at) = self.by_size.range((n, 0)..).next()?;
+        self.remove(at, size);
+        if size > n {
+            if let Some((act_at, act_size)) = self.active.replace((at + n, size - n)) {
+                self.insert(act_at, act_size);
+            }
+        }
+        Some(at)
+    }
+
+    fn release(&mut self, mut at: u32, mut n: u32) {
+        self.flush();
+        if let Some((&prev, &len)) = self.by_addr.range(..at).next_back() {
+            if prev + len == at && prev / BANK == at / BANK {
+                self.remove(prev, len);
+                at = prev;
+                n += len;
+            }
+        }
+        if let Some(&len) = self.by_addr.get(&(at + n)) {
+            if at / BANK == (at + n) / BANK {
+                self.remove(at + n, len);
+                n += len;
+            }
+        }
+        self.insert(at, n);
+    }
+
+    /// Release a batch of retired extents, sorting and coalescing adjacent same-bank runs first
+    /// so a full-screen replacement collapses ~2040 BTree operations into a handful.
+    fn release_batch(&mut self, retired: &mut Vec<Extent>) {
+        if retired.is_empty() {
+            return;
+        }
+        self.flush();
+        if retired.len() == 1 {
+            let (at, n) = retired.pop().unwrap();
+            self.release(at, n);
+            return;
+        }
+        retired.sort_unstable_by_key(|&(at, _)| at);
+        let mut iter = retired.drain(..);
+        let (mut cur_at, mut cur_n) = iter.next().unwrap();
+        for (at, n) in iter {
+            if cur_at + cur_n == at && cur_at / BANK == at / BANK {
+                cur_n += n;
+            } else {
+                self.release(cur_at, cur_n);
+                cur_at = at;
+                cur_n = n;
+            }
+        }
+        self.release(cur_at, cur_n);
+    }
+}
+
+const BANK: u32 = 0x0008_0000;
+type Position = (u16, u16);
+type Extent = (u32, u32);
+
+/// Each strip owns an extent until replaced. Hold the old extent for four
+/// kicks, then reuse it independently of long-lived neighbours.
 pub struct Memory {
-    addrs: std::collections::BTreeMap<(u16, u16), u32>,
-    /// Log entries oldest first: `(virtual start, length, position)`; `None` is padding.
-    log: std::collections::VecDeque<(u32, u32, Option<(u16, u16)>)>,
-    head: u32,
+    live: std::collections::BTreeMap<Position, Extent>,
+    holes: Holes,
+    retired: [Vec<Extent>; PROTECT_DEPTH],
     kicks: u32,
-    /// Positions whose newest strip is not in memory yet.
-    pending: std::collections::BTreeSet<(u16, u16)>,
-    /// Strip addresses of the most recent lists, newest last.
-    history: std::collections::VecDeque<Vec<u32>>,
+    pending: std::collections::BTreeSet<Position>,
+    queue: std::collections::VecDeque<Position>,
+    /// Dense slot-indexed shadow used by [`Memory::frame_grid_transfers_into`] to avoid BTree lookups
+    /// on the steady-state fixed-grid Firefly path.
+    live_grid: Vec<Option<Extent>>,
+    pending_grid: Vec<bool>,
+    queue_grid: std::collections::VecDeque<usize>,
+    /// Reusable single-record staging buffer (at most 16 + MAX_BODY bytes).
+    record_scratch: Vec<u8>,
+    /// Reusable gather-list staging buffer.
+    list_scratch: Vec<u32>,
 }
 
 impl Default for Memory {
@@ -318,32 +455,28 @@ impl Default for Memory {
     }
 }
 
-fn log_len() -> u32 {
-    LOG.iter().map(|(a, b)| b - a).sum()
-}
-
-/// Physical address of a virtual log offset.
-fn phys(v: u32) -> u32 {
-    let first = LOG[0].1 - LOG[0].0;
-    if v < first { LOG[0].0 + v } else { LOG[1].0 + (v - first) }
-}
-
-/// Strips never cross a multiple of this.
-const BANK: u32 = 0x0008_0000;
-
-/// Live strips within this many bytes of the tail are copied forward ahead of need, so the
-/// space they vacate is free of every list the device may still read by the next frame.
-const RESERVE: u32 = 0x0004_0000;
-
 impl Memory {
     pub fn new() -> Self {
+        let mut holes = Holes::default();
+        for (mut at, end) in DATA_RANGES {
+            while at < end {
+                let len = (end - at).min(BANK - at % BANK);
+                holes.insert(at, len);
+                at += len;
+            }
+        }
         Self {
-            addrs: Default::default(),
-            log: Default::default(),
-            head: 0,
+            live: Default::default(),
+            holes,
+            retired: Default::default(),
             kicks: 0,
             pending: Default::default(),
-            history: Default::default(),
+            queue: Default::default(),
+            live_grid: Vec::new(),
+            pending_grid: Vec::new(),
+            queue_grid: std::collections::VecDeque::new(),
+            record_scratch: Vec::with_capacity(16 + MAX_BODY),
+            list_scratch: Vec::with_capacity(2048),
         }
     }
 
@@ -351,164 +484,59 @@ impl Memory {
         self.kicks
     }
 
-    /// Whether some changed strip still waits for room.
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.queue.is_empty() || !self.queue_grid.is_empty()
     }
 
-    /// Free bytes from the head up to the oldest entry.
-    fn free(&self) -> u32 {
-        match self.log.front() {
-            None => log_len() - self.head.min(log_len()),
-            Some(&(tail, _, _)) if tail >= self.head => tail - self.head,
-            Some(_) => log_len() - self.head,
-        }
-    }
-
-    /// Free bytes in all, including past the end of the log back round to the tail.
-    fn total_free(&self) -> u32 {
-        match self.log.front() {
-            None => log_len(),
-            Some(&(tail, _, _)) if tail >= self.head => tail - self.head,
-            Some(&(tail, _, _)) => log_len() - self.head + tail,
-        }
-    }
-
-    /// Bytes from the head before the stretch (or the log) ends.
-    fn run(&self) -> u32 {
-        let first = LOG[0].1 - LOG[0].0;
-        let stretch = if self.head < first { first - self.head } else { log_len() - self.head };
-        // DLM never lets a strip straddle a 512 KiB boundary; neither do we.
-        let at = phys(self.head);
-        stretch.min(BANK - at % BANK)
-    }
-
-    /// Reclaim tail entries that nothing references: not live now and not in the previous
-    /// list (`protected`). Stops at the first entry still in use.
-    fn reclaim(&mut self, protected: &std::collections::HashSet<u32>) {
-        while let Some(&(start, _, pos)) = self.log.front() {
-            let at = phys(start);
-            let live = pos.is_some_and(|p| self.addrs.get(&p) == Some(&at));
-            if live || (pos.is_some() && protected.contains(&at)) {
-                break;
-            }
-            self.log.pop_front();
-            if self.log.is_empty() {
-                self.head = 0;
-            }
-        }
-    }
-
-    /// Room for `n` bytes at the head (padding past a stretch end if needed), or `None`.
-    fn place(&mut self, n: u32, protected: &std::collections::HashSet<u32>) -> Option<u32> {
-        self.reclaim(protected);
-        if self.run() < n {
-            let pad = self.run();
-            if self.free() < pad {
-                return None;
-            }
-            self.log.push_back((self.head, pad, None));
-            self.head = (self.head + pad) % log_len();
-            self.reclaim(protected);
-        }
-        if self.free() < n {
-            return None;
-        }
-        let at = self.head;
-        self.head = (self.head + n) % log_len();
-        Some(at)
-    }
-
-    /// Build the frame that shows `all` (every strip, keyed by position) after `changed` were
-    /// replaced. The first frame of a stream also writes and lists the control block and
-    /// quantiser table; later ones list strips only, as DLM's do.
-    ///
-    /// Nothing the last [`PROTECT_DEPTH`] lists point at is overwritten: the device may still be
-    /// decoding them. A changed strip that finds no room this frame keeps its old copy in the list
-    /// and is written by a later frame ([`Memory::has_pending`]).
+    /// Coalesce newer pixels in place without losing a waiting strip's turn.
+    /// A frame uses the newest available value even when its position was
+    /// queued several frames ago.
     pub fn frame(
         &mut self,
-        changed: &[((u16, u16), Vec<u8>)],
-        all: &std::collections::BTreeMap<(u16, u16), Vec<u8>>,
+        changed: &[Position],
+        all: &std::collections::BTreeMap<Position, Vec<u8>>,
     ) -> Frame {
-        let first = self.kicks == 0;
-        let protected: std::collections::HashSet<u32> =
-            self.history.iter().flatten().copied().chain(self.addrs.values().copied()).collect();
+        let first = self.live.is_empty();
+        let retiring = &mut self.retired[self.kicks as usize % PROTECT_DEPTH];
+        self.holes.release_batch(retiring);
         if first {
+            self.queue.extend(all.keys().copied());
             self.pending.extend(all.keys().copied());
         } else {
-            self.pending.extend(changed.iter().map(|(k, _)| *k));
+            for &pos in changed {
+                if self.pending.insert(pos) {
+                    self.queue.push_back(pos);
+                }
+            }
         }
 
         let mut records = Vec::new();
         let mut body = Vec::with_capacity(MAX_BODY);
-        let mut write = |at: u32, item: &[u8], records: &mut Vec<Vec<u8>>| {
-            let el = element(0x0080, at, item);
-            if body.len() + el.len() > MAX_BODY {
-                records.push(raw_record(std::mem::take(&mut body)));
-            }
-            body.extend(el);
-        };
-
-        self.reclaim(&protected);
-        // Keep the tail moving: copy the live strips at the tail forward whenever room runs
-        // short, so next frame their old copies (and everything dead behind them) come free.
-        let need: u32 = self
-            .pending
-            .iter()
-            .filter_map(|p| all.get(p))
-            .map(|i| (i.len() as u32 + 3) & !3)
-            .sum();
-        let short = (need + 2 * RESERVE).saturating_sub(self.total_free());
-        if !first && short > 0 {
-            // Sweep just enough of the tail to make room for what is waiting (at most half the
-            // free space a frame), so old copies and the dead space behind the tail come back.
-            let window = short.min(self.total_free() / 2).max(RESERVE / 4);
-            let mut span = 0u32;
-            let mut near: Vec<(u16, u16)> = Vec::new();
-            for &(start, n, pos) in &self.log {
-                if span >= window {
-                    break;
-                }
-                span += n;
-                if let Some(p) = pos {
-                    // A pending position moves as its newest strip, which settles it too.
-                    if self.addrs.get(&p) == Some(&phys(start)) {
-                        near.push(p);
-                    }
-                }
-            }
-            for pos in near {
-                let Some(item) = all.get(&pos) else { continue };
-                let n = (item.len() as u32 + 3) & !3;
-                let Some(v) = self.place(n, &protected) else { break };
-                let at = phys(v);
-                write(at, item, &mut records);
-                self.addrs.insert(pos, at);
-                self.log.push_back((v, n, Some(pos)));
-                self.pending.remove(&pos);
-            }
-        }
-        // New strips, leaving RESERVE free for the next frame's tail copies (the first frame has
-        // an empty memory and must place everything).
-        let todo: Vec<(u16, u16)> = self.pending.iter().copied().collect();
-        for pos in todo {
+        for _ in 0..self.queue.len() {
+            let pos = self.queue.pop_front().unwrap();
             let Some(item) = all.get(&pos) else {
                 self.pending.remove(&pos);
                 continue;
             };
             let n = (item.len() as u32 + 3) & !3;
-            if !first && self.total_free() < n + RESERVE {
-                break;
+            let Some(at) = self.holes.take(n) else {
+                self.queue.push_back(pos);
+                continue;
+            };
+            if let Some(old) = self.live.insert(pos, (at, n)) {
+                retiring.push(old);
             }
-            let Some(v) = self.place(n, &protected) else { break };
-            let at = phys(v);
-            write(at, item, &mut records);
-            self.addrs.insert(pos, at);
-            self.log.push_back((v, n, Some(pos)));
             self.pending.remove(&pos);
+            if body.len() + 8 + item.len() > MAX_BODY {
+                records.push(raw_record(body));
+                body = Vec::with_capacity(MAX_BODY);
+            }
+            body.extend_from_slice(&((6 + item.len()) as u16).to_le_bytes());
+            body.extend_from_slice(&0x80u16.to_le_bytes());
+            body.extend_from_slice(&at.to_le_bytes());
+            body.extend_from_slice(item);
         }
-        drop(write);
+        self.holes.flush();
         if !body.is_empty() {
             records.push(raw_record(body));
         }
@@ -522,15 +550,187 @@ impl Memory {
         } else {
             (Vec::new(), 0, Vec::new())
         };
-        list.extend(all.keys().filter_map(|k| self.addrs.get(k).copied()));
+        list.extend(self.live.values().map(|&(addr, _)| addr));
         let list_addr = LIST_SLOTS[self.kicks as usize % LIST_SLOTS.len()];
-        self.history.push_back(all.keys().filter_map(|k| self.addrs.get(k).copied()).collect());
-        while self.history.len() > PROTECT_DEPTH {
-            self.history.pop_front();
-        }
         records.extend(list_records(list_addr, &list));
         self.kicks = self.kicks.wrapping_add(1);
         Frame { header, header_aux, records, strips: list.len(), dropped: self.pending.len() }
+    }
+
+    /// Dense-grid equivalent of [`Memory::frame`] that packs records directly into
+    /// `transfer_size`-byte USB transfer chunks using O(1) slot arrays instead of BTree maps.
+    /// Reuses chunk allocations and returns the count of populated chunks. Only
+    /// `&transfers[..count]` should be submitted, as unused buffers remain allocated.
+    /// Produces byte-identical records and chunk boundaries.
+    pub fn frame_grid_transfers_into<E>(
+        &mut self,
+        changed: &[usize],
+        all: &[Vec<u8>],
+        transfer_size: usize,
+        transfers: &mut Vec<Vec<u8>>,
+        seal_first_header: impl FnOnce(u16, &[u8]) -> Result<Vec<u8>, E>,
+    ) -> Result<usize, E> {
+        let first = self.live_grid.is_empty();
+        if first {
+            self.live_grid = vec![None; all.len()];
+            self.pending_grid = vec![false; all.len()];
+        } else if self.live_grid.len() != all.len() {
+            self.live_grid.resize(all.len(), None);
+            self.pending_grid.resize(all.len(), false);
+        }
+
+        let retiring = &mut self.retired[self.kicks as usize % PROTECT_DEPTH];
+        self.holes.release_batch(retiring);
+        if first {
+            for slot in 0..all.len() {
+                if !all[slot].is_empty() && !self.pending_grid[slot] {
+                    self.pending_grid[slot] = true;
+                    self.queue_grid.push_back(slot);
+                }
+            }
+        } else {
+            for &slot in changed {
+                if slot < self.pending_grid.len() && !self.pending_grid[slot] {
+                    self.pending_grid[slot] = true;
+                    self.queue_grid.push_back(slot);
+                }
+            }
+        }
+
+        for buf in transfers.iter_mut() {
+            buf.clear();
+        }
+        let mut active_chunk = 0usize;
+        if transfers.is_empty() {
+            transfers.push(Vec::with_capacity(transfer_size));
+        }
+
+        let mut push_record = |rec: &[u8]| {
+            if !transfers[active_chunk].is_empty()
+                && transfers[active_chunk].len() + rec.len() > transfer_size
+            {
+                active_chunk += 1;
+                if active_chunk == transfers.len() {
+                    transfers.push(Vec::with_capacity(transfer_size));
+                }
+            }
+            transfers[active_chunk].extend_from_slice(rec);
+        };
+
+        if first {
+            let base = HALVES[0];
+            let mut header = element(0x0080, base, &hex(CONTROL_HEX));
+            header.extend(element(0x0080, base + QUANT_OFFSET, &hex(QUANT_HEX)));
+            let (header, aux) = pad16(header);
+            let sealed = seal_first_header(aux, &header)?;
+            if !sealed.is_empty() {
+                push_record(&sealed);
+            }
+        }
+
+        let finish_record_scratch = |buf: &mut Vec<u8>| {
+            let body_len = buf.len() - 16;
+            let pad = (16 - body_len % 16) % 16;
+            buf.resize(buf.len() + pad, 0);
+            let total_body = body_len + pad;
+            buf[0..2].copy_from_slice(&0u16.to_le_bytes());
+            buf[2..4].copy_from_slice(&((16 + total_body - 4) as u16).to_le_bytes());
+            buf[4..8].copy_from_slice(&4u32.to_le_bytes());
+            buf[8..10].copy_from_slice(&0u16.to_le_bytes());
+            buf[10..12].copy_from_slice(&(pad as u16).to_le_bytes());
+            buf[12..16].copy_from_slice(&0u32.to_le_bytes());
+        };
+
+        let rec = &mut self.record_scratch;
+        rec.clear();
+        rec.resize(16, 0);
+
+        for _ in 0..self.queue_grid.len() {
+            let slot = self.queue_grid.pop_front().unwrap();
+            let item = match all.get(slot) {
+                Some(it) if !it.is_empty() => it,
+                _ => {
+                    if let Some(p) = self.pending_grid.get_mut(slot) {
+                        *p = false;
+                    }
+                    continue;
+                }
+            };
+            let n = (item.len() as u32 + 3) & !3;
+            let Some(at) = self.holes.take(n) else {
+                self.queue_grid.push_back(slot);
+                continue;
+            };
+            if let Some(old) = self.live_grid[slot].replace((at, n)) {
+                retiring.push(old);
+            }
+            self.pending_grid[slot] = false;
+            if (rec.len() - 16) + 8 + item.len() > MAX_BODY {
+                finish_record_scratch(rec);
+                push_record(rec);
+                rec.clear();
+                rec.resize(16, 0);
+            }
+            rec.extend_from_slice(&((6 + item.len()) as u16).to_le_bytes());
+            rec.extend_from_slice(&0x80u16.to_le_bytes());
+            rec.extend_from_slice(&at.to_le_bytes());
+            rec.extend_from_slice(item);
+        }
+        self.holes.flush();
+        if rec.len() > 16 {
+            finish_record_scratch(rec);
+            push_record(rec);
+        }
+
+        // Gather list written directly in LIST_CHUNK_ENTRIES chunks without intermediate Vecs.
+        let list = &mut self.list_scratch;
+        list.clear();
+        if first {
+            let base = HALVES[0];
+            list.push(base);
+            list.push(base + QUANT_OFFSET);
+        }
+        for ext in &self.live_grid {
+            if let Some((addr, _)) = *ext {
+                list.push(addr);
+            }
+        }
+        let list_addr = LIST_SLOTS[self.kicks as usize % LIST_SLOTS.len()];
+        let total_list_bytes = (list.len() * 4) as u16;
+        let chunks = list.chunks(LIST_CHUNK_ENTRIES);
+        let num_chunks = chunks.len();
+        for (index, entries) in chunks.enumerate() {
+            let byte_len = entries.len() * 4;
+            rec.clear();
+            rec.resize(16, 0);
+            rec.extend_from_slice(&((6 + byte_len) as u16).to_le_bytes());
+            rec.extend_from_slice(&0x0180u16.to_le_bytes());
+            rec.extend_from_slice(&(list_addr + (index * LIST_CHUNK_ENTRIES * 4) as u32).to_le_bytes());
+            for &addr in entries {
+                rec.extend_from_slice(&addr.to_le_bytes());
+            }
+            if index + 1 == num_chunks {
+                rec.extend_from_slice(&6u16.to_le_bytes());
+                rec.extend_from_slice(&0x0282u16.to_le_bytes());
+                rec.extend_from_slice(&0u32.to_le_bytes());
+                rec.extend_from_slice(&8u16.to_le_bytes());
+                rec.extend_from_slice(&0x0081u16.to_le_bytes());
+                rec.extend_from_slice(&list_addr.to_le_bytes());
+                rec.extend_from_slice(&total_list_bytes.to_le_bytes());
+                rec.extend_from_slice(&6u16.to_le_bytes());
+                rec.extend_from_slice(&0x0182u16.to_le_bytes());
+                rec.extend_from_slice(&0u32.to_le_bytes());
+            }
+            finish_record_scratch(rec);
+            push_record(rec);
+        }
+        self.kicks = self.kicks.wrapping_add(1);
+        let count = if transfers[active_chunk].is_empty() {
+            active_chunk
+        } else {
+            active_chunk + 1
+        };
+        Ok(count)
     }
 }
 
@@ -590,6 +790,24 @@ mod tests {
     }
 
     #[test]
+    fn full_motion_keeps_all_positions_current_across_reuse() {
+        let mut mem = Memory::new();
+        let mut all = std::collections::BTreeMap::new();
+        for i in 0..2040u16 {
+            all.insert((i / 30, i % 30), vec![0; 256]);
+        }
+        let keys = all.keys().copied().collect::<Vec<_>>();
+        for frame in 0..40 {
+            for item in all.values_mut() {
+                item[0] = frame;
+            }
+            assert_eq!(mem.frame(&keys, &all).dropped, 0);
+            assert_eq!(mem.live.len(), 2040);
+            assert_eq!(mem.holes.by_size.len(), mem.holes.by_addr.len());
+        }
+    }
+
+    #[test]
     fn memory_never_overwrites_a_recent_list_and_every_listed_strip_reads_back() {
         // Simulate the device: apply every element write to the device memory, then
         // check each list entry reads back the current item for its position.
@@ -629,8 +847,8 @@ mod tests {
                 let r = rnd();
                 let key = (((r >> 8) % 68) as u16 * 16, ((r >> 16) % 30) as u16 * 64);
                 let it = item(key.1, key.0, rnd());
-                all.insert(key, it.clone());
-                changed.push((key, it));
+                all.insert(key, it);
+                changed.push(key);
             }
             let f = mem.frame(&changed, &all);
             // Every address a recent list named must be untouched by this frame's writes.
@@ -718,5 +936,119 @@ mod tests {
         assert_eq!(frame.records.len(), 2);
         assert_eq!(frame.records[0].len(), 16 + 192);
         assert_eq!(&frame.records[0][16..24], &hex("3e008000b0241800")[..]);
+    }
+
+    #[test]
+    fn grid_transfers_match_btree_memory_across_churn_and_reuse() {
+        let mut seed = 0x8765_4321u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let make_item = |x: u16, y: u16, r: u32| {
+            let len = ((40 + (r % 900) as usize) + 3) & !3;
+            let mut v = vec![(r & 0xff) as u8; len];
+            v[..2].copy_from_slice(&((len - 2) as u16).to_le_bytes());
+            v[2..4].copy_from_slice(&[0x01, 0x28]);
+            v[4..6].copy_from_slice(&x.to_le_bytes());
+            v[6..8].copy_from_slice(&y.to_le_bytes());
+            v
+        };
+        let (rows, cols) = (68usize, 30usize);
+        let mut map = std::collections::BTreeMap::new();
+        let mut grid = vec![Vec::new(); rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let it = make_item((c * 64) as u16, (r * 16) as u16, rnd());
+                map.insert(((r * 16) as u16, (c * 64) as u16), it.clone());
+                grid[r * cols + c] = it;
+            }
+        }
+        let mut mem_map = Memory::new();
+        let mut mem_grid = Memory::new();
+        let mut reused_transfers: Vec<Vec<u8>> = Vec::new();
+        const TRANSFER_SIZE: usize = 65_536;
+
+        for frame_idx in 0..120 {
+            let mut changed_pos = Vec::new();
+            let mut changed_slots = Vec::new();
+            let count = if frame_idx >= 100 {
+                0
+            } else if frame_idx % 15 == 5 {
+                rows * cols
+            } else {
+                (rnd() % 180) as usize
+            };
+            if count == rows * cols {
+                for slot in 0..rows * cols {
+                    let (r, c) = (slot / cols, slot % cols);
+                    let pos = ((r * 16) as u16, (c * 64) as u16);
+                    let it = make_item(pos.1, pos.0, rnd());
+                    map.insert(pos, it.clone());
+                    grid[slot] = it;
+                    changed_pos.push(pos);
+                    changed_slots.push(slot);
+                }
+            } else {
+                for _ in 0..count {
+                    let slot = (rnd() as usize) % (rows * cols);
+                    let (r, c) = (slot / cols, slot % cols);
+                    let pos = ((r * 16) as u16, (c * 64) as u16);
+                    let it = make_item(pos.1, pos.0, rnd());
+                    map.insert(pos, it.clone());
+                    grid[slot] = it;
+                    changed_pos.push(pos);
+                    changed_slots.push(slot);
+                }
+            }
+
+            let expected = mem_map.frame(&changed_pos, &map);
+            let mut expected_transfers: Vec<Vec<u8>> = Vec::new();
+            let mut chunk: Vec<u8> = Vec::with_capacity(TRANSFER_SIZE);
+            let fake_sealed = if expected.header.is_empty() {
+                Vec::new()
+            } else {
+                let mut h = vec![0xaa; 16];
+                h.extend_from_slice(&expected.header);
+                h
+            };
+            for rec in std::iter::once(&fake_sealed)
+                .filter(|h| !h.is_empty())
+                .chain(expected.records.iter())
+            {
+                if !chunk.is_empty() && chunk.len() + rec.len() > TRANSFER_SIZE {
+                    expected_transfers.push(std::mem::take(&mut chunk));
+                }
+                chunk.extend_from_slice(rec);
+            }
+            if !chunk.is_empty() {
+                expected_transfers.push(chunk);
+            }
+
+            let got_count = mem_grid
+                .frame_grid_transfers_into::<()>(
+                    &changed_slots,
+                    &grid,
+                    TRANSFER_SIZE,
+                    &mut reused_transfers,
+                    |_aux, body| {
+                        let mut h = vec![0xaa; 16];
+                        h.extend_from_slice(body);
+                        Ok(h)
+                    },
+                )
+                .unwrap();
+
+            assert_eq!(
+                &reused_transfers[..got_count],
+                expected_transfers.as_slice(),
+                "frame {frame_idx} transfer bytes or chunk boundaries diverged"
+            );
+            assert_eq!(mem_grid.has_pending(), mem_map.has_pending());
+            assert_eq!(mem_grid.holes.by_addr.len(), mem_grid.holes.by_size.len());
+            assert_eq!(mem_map.holes.by_addr.len(), mem_map.holes.by_size.len());
+        }
     }
 }

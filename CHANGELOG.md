@@ -4,6 +4,10 @@ All notable changes to LinkLite are documented here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Changed (experimental)
+
+- Smoother scrolling and window movement on the Elgato Prompter XL. During heavy motion, LinkLite trades some fine detail for more frequent updates. A still desktop gets a sharper pass, subject to the panel's memory budget.
+
 ## [0.3.21] - 2026-12-12
 
 ### Added (experimental)

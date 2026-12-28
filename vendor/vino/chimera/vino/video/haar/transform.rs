@@ -411,6 +411,98 @@ impl Depth {
         }
     }
 }
+/// Wide eight-bit AC escapes, indexed by signed coefficient biased by the
+/// plane ceiling. Low byte is the length, remaining bits are LSB-first.
+/// As in esc(), coefficients outside the book saturate at the last category.
+const fn wide_table<const N: usize>(ceiling: u32) -> [u32; N] {
+    let mut table = [0; N];
+    let mut i = 0;
+    while i < N {
+        let v = i as i32 - (N / 2) as i32;
+        let magnitude = v.unsigned_abs();
+        let n = u32::BITS - magnitude.leading_zeros();
+        let term = (n < ceiling) as u32;
+        let payload = ((magnitude - ((1 << n) >> 1)) << 1) | (v > 0) as u32;
+        let bits = ((1 << n) - 1) | (((payload.reverse_bits() as u64 >> (32 - n)) as u32) << (n + term));
+        table[i] = (bits << 8) | (2 * n + term);
+        i += 1;
+    }
+    table
+}
+
+static WIDE_Y: [u32; 1023] = wide_table(AC_CMAX);
+static WIDE_C: [u32; 2047] = wide_table(CHROMA_AC_CMAX);
+
+const fn spread_bits_const(v: u32) -> u64 {
+    let mut x = (v & 0xffff) as u64;
+    x = (x | (x << 8)) & 0x00ff_00ff;
+    x = (x | (x << 4)) & 0x0f0f_0f0f;
+    x = (x | (x << 2)) & 0x3333_3333;
+    (x | (x << 1)) & 0x5555_5555
+}
+
+/// Narrow eight-bit escapes (interleaved `(1, payload_bit)` pairs, LSB-first),
+/// indexed by signed value biased by the ceiling. Used for Firefly/Ella DC deltas.
+const fn narrow_table<const N: usize>(ceiling: u32) -> [u32; N] {
+    let mut table = [0u32; N];
+    let mut i = 0;
+    while i < N {
+        let v = i as i32 - (N / 2) as i32;
+        let magnitude = v.unsigned_abs();
+        let n = u32::BITS - magnitude.leading_zeros();
+        let term = (n < ceiling) as u32;
+        let payload = ((magnitude - ((1 << n) >> 1)) << 1) | (v > 0) as u32;
+        let ones = (1u32 << n) - 1;
+        let bits = (spread_bits_const(ones) | (spread_bits_const(payload & ones) << 1)) as u32;
+        table[i] = (bits << 8) | (2 * n + term);
+        i += 1;
+    }
+    table
+}
+
+static NARROW_DC: [u32; 2047] = narrow_table(SOLID_DC_CMAX);
+
+const fn sync_tables(wide: bool) -> ([u32; 64], [u32; 64]) {
+    let mut chroma = [0u32; 64];
+    let mut luma = [0u32; 64];
+    let mut last = 0usize;
+    while last < 64 {
+        let (lk, lpay) = if last == 0 {
+            (6u32, 0u32)
+        } else {
+            let k = usize::BITS - 1 - (COEFFS - last).leading_zeros();
+            let end = COEFFS - (1usize << k);
+            (k, (end - last) as u32)
+        };
+        let lones = (1u32 << lk) - 1;
+        let lbits = if wide {
+            let msb = ((lpay.reverse_bits() as u64) >> (32 - lk)) as u32;
+            lones | (msb << (lk + 1))
+        } else {
+            (spread_bits_const(lones) | (spread_bits_const(lpay & lones) << 1)) as u32
+        };
+        luma[last] = (lbits << 8) | (2 * lk + 1);
+
+        if last > 0 {
+            let ck = usize::BITS - 1 - (last + 1).leading_zeros();
+            let cpay = (last - ((1usize << ck) - 1)) as u32;
+            let cones = (1u32 << ck) - 1;
+            let cbits = if wide {
+                let msb = ((cpay.reverse_bits() as u64) >> (32 - ck)) as u32;
+                cones | (msb << (ck + 1))
+            } else {
+                (spread_bits_const(cones) | (spread_bits_const(cpay & cones) << 1)) as u32
+            };
+            chroma[last] = (cbits << 8) | (2 * ck + 1);
+        }
+        last += 1;
+    }
+    (chroma, luma)
+}
+
+const SYNC_WIDE: ([u32; 64], [u32; 64]) = sync_tables(true);
+const SYNC_NARROW: ([u32; 64], [u32; 64]) = sync_tables(false);
+
 /// LSB-first bit accumulator for the production AC-strip coder.
 ///
 /// Bits are buffered in a 64-bit word and appended to `out` eight bytes at a time. `out` is
@@ -460,7 +552,7 @@ impl Bits {
     ///
     /// `value` must have no bits at or above `len`, and `len < 64`, so a word crosses at most one
     /// accumulator boundary. `#[inline(always)]` keeps `acc`/`nacc` in registers across a run of
-    /// codes; the eight-byte spill stays out of line.
+    /// codes, including the occasional eight-byte spill.
     #[inline(always)]
     fn put(&mut self, value: u64, len: u32) -> Result {
         debug_assert!(len < 64 && value >> len == 0);
@@ -470,17 +562,10 @@ impl Bits {
         if self.nacc >= 64 {
             // `acc` now holds 64 complete bits; the `nacc - 64` that did not fit are the top of
             // `value`. `old > 0` here because `len < 64`, so the shift is in range.
-            self.spill()?;
+            self.out.extend_from_slice(&self.acc.to_le_bytes(), GFP_KERNEL)?;
             self.acc = value >> (64 - old);
             self.nacc = old + len - 64;
         }
-        Ok(())
-    }
-
-    /// Write the full accumulator out. Cold: once per 64 bits. The caller resets `acc`/`nacc`.
-    #[inline(never)]
-    fn spill(&mut self) -> Result {
-        self.out.extend_from_slice(&self.acc.to_le_bytes(), GFP_KERNEL)?;
         Ok(())
     }
 
@@ -490,6 +575,22 @@ impl Bits {
         self.out
             .extend_from_slice(&self.acc.to_le_bytes()[..nbytes], GFP_KERNEL)?;
         Ok(self.out)
+    }
+
+    /// Flush the final partial byte in place without moving `out`, returning the backing slice.
+    #[inline]
+    pub(crate) fn finish_in_place(&mut self) -> Result<&[u8]> {
+        let nbytes = self.nacc.div_ceil(8) as usize;
+        self.out
+            .extend_from_slice(&self.acc.to_le_bytes()[..nbytes], GFP_KERNEL)?;
+        (self.acc, self.nacc) = (0, 0);
+        Ok(&self.out)
+    }
+
+    /// Return the underlying buffer so a caller can reuse its allocation across strips.
+    #[inline]
+    pub(crate) fn into_buf(self) -> KVec<u8> {
+        self.out
     }
 
     /// The one code every field in a strip is built from: a unary category of `count` ones, a
@@ -555,6 +656,7 @@ impl Bits {
     /// replaces. For `k=floor(log2(64-last))` the category is `k` and the payload the `k`-bit
     /// value `(64-2^k)-last`; a flat block is the maximum category with an all-zero payload,
     /// which is why it reads as one fixed-width code rather than a position.
+    #[allow(dead_code)]
     fn sync_unit_after(&mut self, last: usize, skip: u32) -> Result {
         // The remaining root branches are zero bits ahead of the code.
         self.put(0, 2 - skip)?;
@@ -568,6 +670,7 @@ impl Bits {
         }
     }
 
+    #[allow(dead_code)]
     fn sync_unit(&mut self, last: usize) -> Result {
         self.sync_unit_after(last, 0)
     }
@@ -597,35 +700,103 @@ pub(crate) fn quantize_dc_round(plane: usize, v: i32) -> i32 {
     (v + (1 << (shift - 1))) >> shift
 }
 impl Bits {
-    /// Exact chroma last-position tree node. For `c=floor(log2(last+1))` the category is `c`
-    /// and the payload the `c`-bit offset `last-(2^c-1)`.
-    fn chroma_base(&mut self, last: usize) -> Result {
-        debug_assert!(last > 0 && last < COEFFS);
-        let c = usize::BITS - 1 - (last + 1).leading_zeros();
-        self.unary(c, true, (last - ((1usize << c) - 1)) as u32)
+    /// Pack one block's three-plane significance tree into `(word, nbits)` (`nbits <= 39`).
+    #[inline(always)]
+    fn pack_sync_unit(
+        coding: super::super::video_arm::CodeTables,
+        lcr: usize,
+        lcb: usize,
+        ly: usize,
+    ) -> (u64, u32) {
+        debug_assert!(lcr < COEFFS && lcb < COEFFS && ly < COEFFS);
+        let (chroma, luma) = match coding {
+            super::super::video_arm::CodeTables::Wide => &SYNC_WIDE,
+            super::super::video_arm::CodeTables::Narrow => &SYNC_NARROW,
+        };
+        let le = luma[ly];
+        let (lw, ln) = (u64::from(le >> 8), le & 255);
+        match (lcr != 0, lcb != 0) {
+            (false, false) => (lw << 2, ln + 2),
+            (true, false) => {
+                let re = chroma[lcr];
+                let (rw, rn) = (u64::from(re >> 8), re & 255);
+                (rw | (lw << (rn + 1)), rn + 1 + ln)
+            }
+            (false, true) => {
+                let be = chroma[lcb];
+                let (bw, bn) = (u64::from(be >> 8), be & 255);
+                ((bw << 1) | (lw << (1 + bn)), 1 + bn + ln)
+            }
+            (true, true) => {
+                let re = chroma[lcr];
+                let be = chroma[lcb];
+                let (rw, rn) = (u64::from(re >> 8), re & 255);
+                let (bw, bn) = (u64::from(be >> 8), be & 255);
+                (rw | (bw << rn) | (lw << (rn + bn)), rn + bn + ln)
+            }
+        }
     }
 
     /// One block's three-plane significance tree. The luma code begins with two
     /// zero root branches. A present Cr replaces the first with its chroma node; a present Cb
     /// replaces the second.
+    #[inline(always)]
     pub(crate) fn colour_sync_unit(&mut self, lcr: usize, lcb: usize, ly: usize) -> Result {
-        match (lcr != 0, lcb != 0) {
-            (false, false) => self.sync_unit(ly),
-            (true, false) => {
-                self.chroma_base(lcr)?;
-                self.sync_unit_after(ly, 1)
-            }
-            (false, true) => {
-                self.put(0, 1)?;
-                self.chroma_base(lcb)?;
-                self.sync_unit_after(ly, 2)
-            }
-            (true, true) => {
-                self.chroma_base(lcr)?;
-                self.chroma_base(lcb)?;
-                self.sync_unit_after(ly, 2)
-            }
+        let (word, len) = Self::pack_sync_unit(self.coding, lcr, lcb, ly);
+        self.put(word, len)
+    }
+
+    /// Emit all 16 blocks' significance trees and DC deltas in one pre-reserved register loop.
+    pub(crate) fn write_strip_main(
+        &mut self,
+        lasts: &[(usize, usize, usize)],
+        dcs: &[(i32, i32, i32)],
+        depth: Depth,
+    ) -> Result {
+        // Each sync unit is <= 39 bits (5 bytes); each DC triple is <= 60 bits at 8-bit
+        // (8 bytes) or <= 75 bits at 10-bit (10 bytes). Reserve once for the whole main region.
+        self.out.reserve(lasts.len() * 5 + dcs.len() * 10 + 16, GFP_KERNEL)?;
+        let coding = self.coding;
+        for &(lcr, lcb, ly) in lasts {
+            let (word, bits) = Self::pack_sync_unit(coding, lcr, lcb, ly);
+            self.put(word, bits)?;
         }
+
+        if depth == Depth::Eight {
+            let table: &[u32; 2047] = match coding {
+                super::super::video_arm::CodeTables::Wide => &WIDE_C,
+                super::super::video_arm::CodeTables::Narrow => &NARROW_DC,
+            };
+            let (mut pcr, mut pcb, mut py) = (0i32, 0i32, 0i32);
+            for &(cr, cb, yv) in dcs {
+                let dcr = cr - pcr;
+                let dcb = cb - pcb;
+                let dy = yv - py;
+                (pcr, pcb, py) = (cr, cb, yv);
+                if (dcr | dcb | dy) == 0 {
+                    self.put(0u64, 3)?;
+                } else {
+                    let ea = table[(dcr.clamp(-1023, 1023) + 1023) as usize];
+                    let eb = table[(dcb.clamp(-1023, 1023) + 1023) as usize];
+                    let ec = table[(dy.clamp(-1023, 1023) + 1023) as usize];
+                    let (a, na) = (u64::from(ea >> 8), ea & 255);
+                    let (b, nb) = (u64::from(eb >> 8), eb & 255);
+                    let (c, nc) = (u64::from(ec >> 8), ec & 255);
+                    self.put(a | (b << na) | (c << (na + nb)), na + nb + nc)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let dc_cmax = depth.dc_cmax();
+        let (mut pcr, mut pcb, mut py) = (0i32, 0i32, 0i32);
+        for &(cr, cb, yv) in dcs {
+            self.esc(cr - pcr, dc_cmax)?;
+            self.esc(cb - pcb, dc_cmax)?;
+            self.esc(yv - py, dc_cmax)?;
+            (pcr, pcb, py) = (cr, cb, yv);
+        }
+        Ok(())
     }
 
     /// One block's colour AC: present planes in (Cr, Cb, Y) order, positions `1..=last`,
@@ -648,6 +819,82 @@ impl Bits {
         result
     }
 
+    /// One block's 8-bit colour AC from `i16` quantized planes (produced by the fused NEON
+    /// 8-bit encoder). Emits the exact same bits as [`Bits::colour_block_ac`] at `Depth::Eight`.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[inline(always)]
+    pub(crate) fn colour_block_ac_i16(
+        &mut self,
+        qcr: &[i16; COEFFS],
+        qcb: &[i16; COEFFS],
+        qy: &[i16; COEFFS],
+        lcr: usize,
+        lcb: usize,
+        ly: usize,
+    ) -> Result {
+        if self.ac_coding == super::super::video_arm::CodeTables::Wide {
+            if lcr != 0 {
+                self.wide_plane(&qcr[1..=lcr], &WIDE_C)?;
+            }
+            if lcb != 0 {
+                self.wide_plane(&qcb[1..=lcb], &WIDE_C)?;
+            }
+            if ly != 0 {
+                self.wide_plane(&qy[1..=ly], &WIDE_Y)?;
+            }
+            return Ok(());
+        }
+        let outer = self.coding;
+        self.coding = self.ac_coding;
+        let res = (|| {
+            for &(q, last, cmax) in &[
+                (qcr, lcr, CHROMA_AC_CMAX),
+                (qcb, lcb, CHROMA_AC_CMAX),
+                (qy, ly, AC_CMAX),
+            ] {
+                for &v in &q[1..=last] {
+                    self.esc(i32::from(v), cmax)?;
+                }
+            }
+            Ok(())
+        })();
+        self.coding = outer;
+        res
+    }
+
+    /// Three wide codes occupy at most 60 bits, so they share one append
+    /// and one accumulator overflow check. Pre-reserves the output buffer once
+    /// so a spill can append a word without growing the buffer.
+    #[inline(always)]
+    fn wide_plane<const N: usize, T: Copy + Into<i32>>(&mut self, values: &[T], table: &[u32; N]) -> Result {
+        if values.is_empty() {
+            return Ok(());
+        }
+        // Each code is at most 20 bits (2.5 bytes), plus up to 8 bytes for a flush.
+        self.out.reserve(values.len() * 3 + 8, GFP_KERNEL)?;
+        let limit = (N / 2) as i32;
+        let code = |v: T| {
+            let entry = table[(v.into().clamp(-limit, limit) + limit) as usize];
+            (u64::from(entry >> 8), entry & 255)
+        };
+        let mut triples = values.chunks_exact(3);
+        for chunk in &mut triples {
+            if (chunk[0].into() | chunk[1].into() | chunk[2].into()) == 0 {
+                self.put(0u64, 3)?;
+            } else {
+                let (a, na) = code(chunk[0]);
+                let (b, nb) = code(chunk[1]);
+                let (c, nc) = code(chunk[2]);
+                self.put(a | (b << na) | (c << (na + nb)), na + nb + nc)?;
+            }
+        }
+        for &v in triples.remainder() {
+            let (word, len) = code(v);
+            self.put(word, len)?;
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn colour_block_ac_inner(
@@ -660,6 +907,11 @@ impl Bits {
         ly: usize,
         depth: Depth,
     ) -> Result {
+        if self.coding == super::super::video_arm::CodeTables::Wide && depth == Depth::Eight {
+            self.wide_plane(&qcr[1..=lcr], &WIDE_C)?;
+            self.wide_plane(&qcb[1..=lcb], &WIDE_C)?;
+            return self.wide_plane(&qy[1..=ly], &WIDE_Y);
+        }
         for &(q, last, cmax) in &[
             (qcr, lcr, depth.chroma_ac_cmax()),
             (qcb, lcb, depth.chroma_ac_cmax()),
@@ -671,6 +923,33 @@ impl Bits {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn batched_wide_codes_match_individual_escapes() {
+    let coding = super::super::video_arm::CodeTables::Wide;
+    for ceiling in [AC_CMAX, CHROMA_AC_CMAX] {
+        for prefix in 0..64 {
+            let mut scalar = Bits::over(KVec::new(), coding);
+            let mut batched = Bits::over(KVec::new(), coding);
+            scalar.put(0, prefix).unwrap();
+            batched.put(0, prefix).unwrap();
+            for values in (-1100..=1100).collect::<Vec<i32>>().chunks(63)
+                .chain([&[i32::MIN, i32::MAX][..], &[0][..], &[][..]]) {
+                for &v in values {
+                    scalar.esc(v, ceiling).unwrap();
+                }
+                if ceiling == AC_CMAX {
+                    batched.wide_plane(values, &WIDE_Y).unwrap();
+                } else {
+                    batched.wide_plane(values, &WIDE_C).unwrap();
+                }
+            }
+            assert_eq!(scalar.nacc, batched.nacc);
+            assert_eq!(scalar.finish().unwrap()[..], batched.finish().unwrap()[..]);
+        }
     }
 }
 
