@@ -802,9 +802,9 @@ pub(crate) fn motion_strip(
     let mut px = RgbRows { ten_bit: dock.ten_bit, width, rgb };
     let mut blocks = video::haar::colour_strip_blocks(dock.geometry(), sx, sy, &mut px)?;
     for block in blocks.iter_mut() {
-        block.ly = trim_ac(&mut block.qy, 18);
-        block.lcr = trim_ac(&mut block.qcr, 6);
-        block.lcb = trim_ac(&mut block.qcb, 6);
+        if block.ly >= 4 { block.ly = trim_ac(&mut block.qy, 18); }
+        if block.lcr >= 4 { block.lcr = trim_ac(&mut block.qcr, 6); }
+        if block.lcb >= 4 { block.lcb = trim_ac(&mut block.qcb, 6); }
     }
     let encode = |blocks: &[video::haar::ColourBlock]| {
         video::haar::colour_strip(dock.geometry(), blocks, sx as u16, sy as u16)

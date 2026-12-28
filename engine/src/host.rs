@@ -115,6 +115,7 @@ struct Accepting {
     padded_height: usize,
     strip_w: usize,
     strip_h: usize,
+    firefly: bool,
 }
 
 impl Accepting {
@@ -149,6 +150,9 @@ struct Mailbox {
     /// window for a blinking cursor); hashing the raw pixels per strip finds the strips that
     /// actually moved, and only those are converted and handed to the codec.
     strip_hashes: Vec<u64>,
+    /// The single 1080p Firefly trades one BGRA buffer for direct equality
+    /// checks on large redraws. Other docks keep the smaller strip hashes.
+    previous_bgra: Vec<u8>,
     /// Reused capture-damage scratch; protected by the same lock as the surface.
     candidates: Vec<bool>,
     /// Strips whose pixels changed since the engine last took the surface.
@@ -392,6 +396,10 @@ impl Shared {
         if fresh {
             mailbox.surface = vec![0; surface_len];
             mailbox.strip_hashes = vec![0; tile_count];
+            if a.firefly {
+                // frame_len already validated width * 4 * height <= len.
+                mailbox.previous_bgra = vec![0; width * 4 * height];
+            }
             mailbox.candidates = vec![false; tile_count];
             mailbox.changed = vec![false; tile_count];
             mailbox.changed_count = 0;
@@ -426,33 +434,56 @@ impl Shared {
         // Each strip row owns a disjoint band of the surface, so bands convert in parallel on the
         // shared worker pool.
         let band_bytes = a.padded_width * 3 * a.strip_h;
-        let mut bands: Vec<(usize, &mut [u8], &mut [u64], &mut [bool], usize)> = mailbox
+        let mut previous = mailbox.previous_bgra.chunks_mut(width * 4 * a.strip_h);
+        type Band<'a> = (usize, &'a mut [u8], &'a mut [u64], &'a mut [bool], Option<&'a mut [u8]>, usize);
+        let mut bands: Vec<Band<'_>> = mailbox
             .surface
             .chunks_mut(band_bytes)
             .zip(mailbox.strip_hashes.chunks_mut(tiles_x))
             .zip(mailbox.changed.chunks_mut(tiles_x))
             .enumerate()
-            .filter(|(ty, _)| candidates[ty * tiles_x..(ty + 1) * tiles_x].contains(&true))
-            .map(|(ty, ((band, hashes), changed))| (ty, band, hashes, changed, 0))
+            .map(|(ty, ((band, hashes), changed))| (ty, band, hashes, changed, previous.next(), 0))
+            .filter(|(ty, ..)| candidates[ty * tiles_x..(ty + 1) * tiles_x].contains(&true))
             .collect();
-        let work = |(ty, band, hashes, changed, newly): &mut (usize, &mut [u8], &mut [u64], &mut [bool], usize)| {
+        let work = |(ty, band, hashes, changed, previous, newly): &mut Band<'_>| {
             let y0 = *ty * a.strip_h;
             let rows = a.strip_h.min(height.saturating_sub(y0));
+            if let Some(old) = previous.as_deref() {
+                // SCK often labels a complete window dirty for a tiny change.
+                // Skip matching bands with a single contiguous comparison.
+                if stride == width * 4 && old == &bgra[y0 * stride..][..old.len()] {
+                    return;
+                }
+            }
             for tx in 0..tiles_x {
                 if !candidates[*ty * tiles_x + tx] {
                     continue;
                 }
                 let x0 = tx * a.strip_w;
                 let cols = a.strip_w.min(width - x0);
-                let hash = bgra_strip_hash(bgra, stride, x0, y0, cols, rows);
-                if hash == hashes[tx] {
-                    continue;
+                if previous.is_none() {
+                    let hash = bgra_strip_hash(bgra, stride, x0, y0, cols, rows);
+                    if hash == hashes[tx] {
+                        continue;
+                    }
+                    hashes[tx] = hash;
                 }
-                hashes[tx] = hash;
+                let mut different = false;
                 for dy in 0..rows {
-                    let source = &bgra[(y0 + dy) * stride + x0 * 4..(y0 + dy) * stride + (x0 + cols) * 4];
+                    let source = &bgra[(y0 + dy) * stride + x0 * 4..][..cols * 4];
+                    if let Some(old) = previous.as_deref_mut() {
+                        let dest = &mut old[(dy * width + x0) * 4..][..cols * 4];
+                        if dest == source {
+                            continue;
+                        }
+                        dest.copy_from_slice(source);
+                    }
                     let target = &mut band[dy * a.padded_width * 3 + x0 * 3..][..cols * 3];
                     bgra_to_rgb(target, source);
+                    different = true;
+                }
+                if !different {
+                    continue;
                 }
                 if !changed[tx] {
                     changed[tx] = true;
@@ -463,7 +494,7 @@ impl Shared {
         // A few bands (a cursor blink, a typed character) are cheaper than waking a worker.
         let threads = if bands.len() < 4 { 1 } else { STREAMING_THREADS };
         vino_chimera::pool::for_each_mut(&mut bands, threads, |_, band| work(band));
-        let newly: usize = bands.iter().map(|band| band.4).sum();
+        let newly: usize = bands.iter().map(|band| band.5).sum();
         drop(bands);
         mailbox.changed_count += newly;
         if newly == 0 && !mailbox.all_changed {
@@ -1102,7 +1133,7 @@ fn attach(
     let (strip_w, strip_h) = session.profile().strip_dims();
     shared.open(
         usize::from(head),
-        Accepting { width: mode.width, height: mode.height, padded_width, padded_height, strip_w, strip_h },
+        Accepting { width: mode.width, height: mode.height, padded_width, padded_height, strip_w, strip_h, firefly: session.profile().is_firefly() },
     );
     events.attached(head, &monitor, mode, &edid_bytes, session.profile().hw_cursor());
     outputs[usize::from(head)] = Some(Output {
@@ -1256,7 +1287,7 @@ mod tests {
 
     /// A surface whose codec strips are `strip_w` x `strip_h` (1x1 makes every pixel a strip).
     fn accepting(width: usize, height: usize, padded_width: usize, padded_height: usize) -> Accepting {
-        Accepting { width, height, padded_width, padded_height, strip_w: 1, strip_h: 1 }
+        Accepting { width, height, padded_width, padded_height, strip_w: 1, strip_h: 1, firefly: false }
     }
 
     #[test]
@@ -1496,6 +1527,30 @@ mod tests {
         assert_eq!(shadow, expected);
         shared.submit_frame(0, &bgra, 32, 7, 9, []);
         assert_eq!(shared.take_frame(0, &mut shadow), None);
+    }
+
+    #[test]
+    fn firefly_cache_matches_hashes_through_partial_damage_and_coalescing() {
+        let shared = Shared::new();
+        let a = Accepting { strip_w: 64, strip_h: 16, ..accepting(191, 87, 192, 96) };
+        shared.open(0, a);
+        shared.open(1, Accepting { firefly: true, ..a });
+        let (mut expected, mut actual) = (Vec::new(), Vec::new());
+        for stride in [191 * 4, 800] {
+            let mut frame = vec![0; frame_len(stride, a.width, a.height).unwrap()];
+            for i in 0..100 {
+                let (x, y) = ((i * 37) % a.width, (i * 23) % a.height);
+                if i % 3 != 0 { frame[y * stride + x * 4] ^= 23; }
+                let rect = if i % 5 == 0 { (0, 0, a.width, a.height) } else { (x, y, x+1, y+1) };
+                for head in 0..2 {
+                    shared.submit_frame(head, &frame, stride, a.width, a.height, [rect]);
+                }
+                if i % 4 != 1 {
+                    assert_eq!(shared.take_frame(0, &mut expected), shared.take_frame(1, &mut actual));
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
     }
 
     #[test]

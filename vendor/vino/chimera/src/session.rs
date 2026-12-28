@@ -76,22 +76,70 @@ pub struct PresentTiming {
     pub coarse_fallback: bool,
 }
 
-/// Reverse whole RGB888 pixels. Fixed-size chunks let LLVM vectorize the
-/// channel shuffle; keep the allocation across frames and split rows across cores.
-fn mirror_rgb(out: &mut Vec<u8>, rgb: &[u8], width: usize, height: usize) -> Result<(), String> {
-    if width.checked_mul(height).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) || width == 0 {
-        return Err(format!("{} bytes is not a {width}x{height} RGB surface", rgb.len()));
-    }
-    out.resize(rgb.len(), 0);
-    let row = width * 3;
-    let mut rows: Vec<_> = out.chunks_exact_mut(row).collect();
-    crate::pool::for_each_mut(&mut rows, crate::pool::STREAMING_THREADS, |i, dst| {
-        let src = &rgb[i * row..(i + 1) * row];
-        for (s, d) in src.chunks_exact(3).rev().zip(dst.chunks_exact_mut(3)) {
-            d.copy_from_slice(s);
+/// Reverse only the pixels in a changed span, preserving RGB channel order.
+fn reverse_pixels(src: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "aarch64")]
+    let (src, dst) = {
+        use core::arch::aarch64::*;
+        let mut groups = src.rchunks_exact(48);
+        for (s, d) in groups.by_ref().zip(dst.chunks_exact_mut(48)) {
+            // SAFETY: AArch64 has NEON. Both slices cover exactly 16 RGB triples.
+            unsafe {
+                let v = vld3q_u8(s.as_ptr());
+                let reverse = |x| {
+                    let halves = vrev64q_u8(x);
+                    vextq_u8::<8>(halves, halves)
+                };
+                vst3q_u8(d.as_mut_ptr(), uint8x16x3_t(reverse(v.0), reverse(v.1), reverse(v.2)));
+            }
         }
-    });
-    Ok(())
+        let tail = groups.remainder();
+        (tail, &mut dst[src.len() - tail.len()..])
+    };
+    for (s, d) in src.chunks_exact(3).rev().zip(dst.chunks_exact_mut(3)) {
+        d.copy_from_slice(s);
+    }
+}
+
+#[derive(Default)]
+struct Mirror {
+    width: usize,
+    pixels: Vec<u8>,
+}
+
+impl Mirror {
+    /// The source is the engine's retained shadow. An empty hint repaints
+    /// existing pixels. A replacement surface or missing hint seeds the cache.
+    fn update(&mut self, rgb: &[u8], width: usize, height: usize,
+              dirty: Option<&[(usize, usize, usize, usize)]>) -> Result<(), String> {
+        if width == 0 || height == 0 ||
+            width.checked_mul(height).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) {
+            return Err(format!("{} bytes is not a {width}x{height} RGB surface", rgb.len()));
+        }
+        let row = width * 3;
+        if self.width == width && self.pixels.len() == rgb.len() {
+            if let Some(rects) = dirty {
+                for &(x0, y0, x1, y1) in rects {
+                    let x1 = x1.min(width);
+                    if x0 >= x1 { continue; }
+                    for y in y0..y1.min(height) {
+                        let base = y * row;
+                        let end = base + row;
+                        reverse_pixels(&rgb[base + x0 * 3..base + x1 * 3],
+                                       &mut self.pixels[end - x1 * 3..end - x0 * 3]);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        self.width = width;
+        self.pixels.resize(rgb.len(), 0);
+        for (src, dst) in rgb.chunks_exact(row).zip(self.pixels.chunks_exact_mut(row)) {
+            reverse_pixels(src, dst);
+        }
+        Ok(())
+    }
 }
 
 /// One authenticated userspace control session.
@@ -103,7 +151,7 @@ pub struct ControlSession {
     /// Mirror the surface left to right. A prompter is read through beam-splitter glass, which
     /// mirrors it, so a Firefly gets it pre-mirrored; `LINKLITE_FIREFLY_MIRROR=0` shows it as is.
     firefly_mirror: bool,
-    mirror_buffer: Vec<u8>,
+    mirror_buffer: Mirror,
     keys: SessionKeys,
     wire_seq: u32,
     inner_counter: u16,
@@ -197,7 +245,7 @@ impl ControlSession {
         }
         Ok(Self {
             dock,
-            mirror_buffer: Vec::new(),
+            mirror_buffer: Mirror::default(),
             firefly_mirror: profile.is_firefly()
                 && std::env::var("LINKLITE_FIREFLY_MIRROR").map_or(true, |v| v != "0"),
             profile,
@@ -674,7 +722,7 @@ impl ControlSession {
         let started = Instant::now();
         let mirrored_dirty: Vec<(usize, usize, usize, usize)>;
         let (rgb, dirty) = if self.firefly_mirror && width > 0 && height > 0 {
-            mirror_rgb(&mut self.mirror_buffer, rgb, width, height)?;
+            self.mirror_buffer.update(rgb, width, height, dirty)?;
             mirrored_dirty = dirty
                 .unwrap_or(&[])
                 .iter()
@@ -682,7 +730,7 @@ impl ControlSession {
                     (width - x1.min(width), y0, width - x0.min(width), y1)
                 })
                 .collect();
-            (self.mirror_buffer.as_slice(), dirty.map(|_| mirrored_dirty.as_slice()))
+            (self.mirror_buffer.pixels.as_slice(), dirty.map(|_| mirrored_dirty.as_slice()))
         } else {
             (rgb, dirty)
         };
@@ -1921,12 +1969,27 @@ fn prefix_frame(
 mod tests {
     #[test]
     fn mirror_is_row_local_and_reusable() {
-        let mut buf = Vec::new();
-        super::mirror_rgb(&mut buf, &(0..18).collect::<Vec<_>>(), 3, 2).unwrap();
-        assert_eq!(buf, [6,7,8,3,4,5,0,1,2,15,16,17,12,13,14,9,10,11]);
-        super::mirror_rgb(&mut buf, &[4,5,6], 1, 1).unwrap();
-        assert_eq!(buf, [4,5,6]);
-        assert!(super::mirror_rgb(&mut buf, &[0; 5], 2, 1).is_err());
+        let mut buf = Mirror::default();
+        for width in [1, 3, 15, 16, 17, 64, 65, 1920] {
+            let mut rgb: Vec<u8> = (0..width*9).map(|i| i as u8).collect();
+            let reference = |data: &[u8]| -> Vec<u8> {
+                data.chunks_exact(width * 3).flat_map(|r| r.chunks_exact(3).rev().flatten().copied()).collect()
+            };
+            buf.update(&rgb, width, 3, Some(&[])).unwrap();
+            assert_eq!(buf.pixels, reference(&rgb));
+            let x = width / 4;
+            rgb[width*3+x*3..width*6].fill(47);
+            buf.update(&rgb, width, 3, Some(&[(x,1,width+10,2),(x,1,width,2),(width,0,0,1)])).unwrap();
+            assert_eq!(buf.pixels, reference(&rgb));
+            buf.update(&rgb, width, 3, Some(&[])).unwrap();
+            assert_eq!(buf.pixels, reference(&rgb));
+            buf.update(&rgb, 3, width, Some(&[])).unwrap();
+            assert_eq!(&buf.pixels[..3], &rgb[6..9]);
+            rgb.fill(42);
+            buf.update(&rgb, width, 3, None).unwrap();
+            assert_eq!(buf.pixels, rgb);
+        }
+        assert!(buf.update(&[0; 5], 2, 1, None).is_err());
     }
 
     use super::*;

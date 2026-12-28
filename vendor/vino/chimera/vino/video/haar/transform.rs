@@ -411,6 +411,28 @@ impl Depth {
         }
     }
 }
+/// Wide eight-bit AC escapes, indexed by signed coefficient biased by the
+/// plane ceiling. Low byte is the length, remaining bits are LSB-first.
+/// As in esc(), coefficients outside the book saturate at the last category.
+const fn wide_table<const N: usize>(ceiling: u32) -> [u32; N] {
+    let mut table = [0; N];
+    let mut i = 0;
+    while i < N {
+        let v = i as i32 - (N / 2) as i32;
+        let magnitude = v.unsigned_abs();
+        let n = u32::BITS - magnitude.leading_zeros();
+        let term = (n < ceiling) as u32;
+        let payload = ((magnitude - ((1 << n) >> 1)) << 1) | (v > 0) as u32;
+        let bits = ((1 << n) - 1) | (((payload.reverse_bits() as u64 >> (32 - n)) as u32) << (n + term));
+        table[i] = (bits << 8) | (2 * n + term);
+        i += 1;
+    }
+    table
+}
+
+static WIDE_Y: [u32; 1023] = wide_table(AC_CMAX);
+static WIDE_C: [u32; 2047] = wide_table(CHROMA_AC_CMAX);
+
 /// LSB-first bit accumulator for the production AC-strip coder.
 ///
 /// Bits are buffered in a 64-bit word and appended to `out` eight bytes at a time. `out` is
@@ -648,6 +670,29 @@ impl Bits {
         result
     }
 
+    /// Three wide codes occupy at most 60 bits, so they share one append
+    /// and one accumulator overflow check, including for a run of zeros.
+    #[inline(always)]
+    fn wide_plane<const N: usize>(&mut self, values: &[i32], table: &[u32; N]) -> Result {
+        let limit = (N / 2) as i32;
+        let code = |v: i32| {
+            let entry = table[(v.clamp(-limit, limit) + limit) as usize];
+            (u64::from(entry >> 8), entry & 255)
+        };
+        let mut triples = values.chunks_exact(3);
+        for chunk in &mut triples {
+            let (a, na) = code(chunk[0]);
+            let (b, nb) = code(chunk[1]);
+            let (c, nc) = code(chunk[2]);
+            self.put(a | (b << na) | (c << (na + nb)), na + nb + nc)?;
+        }
+        for &v in triples.remainder() {
+            let (word, len) = code(v);
+            self.put(word, len)?;
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn colour_block_ac_inner(
@@ -660,6 +705,11 @@ impl Bits {
         ly: usize,
         depth: Depth,
     ) -> Result {
+        if self.coding == super::super::video_arm::CodeTables::Wide && depth == Depth::Eight {
+            self.wide_plane(&qcr[1..=lcr], &WIDE_C)?;
+            self.wide_plane(&qcb[1..=lcb], &WIDE_C)?;
+            return self.wide_plane(&qy[1..=ly], &WIDE_Y);
+        }
         for &(q, last, cmax) in &[
             (qcr, lcr, depth.chroma_ac_cmax()),
             (qcb, lcb, depth.chroma_ac_cmax()),
@@ -671,6 +721,33 @@ impl Bits {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn batched_wide_codes_match_individual_escapes() {
+    let coding = super::super::video_arm::CodeTables::Wide;
+    for ceiling in [AC_CMAX, CHROMA_AC_CMAX] {
+        for prefix in 0..64 {
+            let mut scalar = Bits::over(KVec::new(), coding);
+            let mut batched = Bits::over(KVec::new(), coding);
+            scalar.put(0, prefix).unwrap();
+            batched.put(0, prefix).unwrap();
+            for values in (-1100..=1100).collect::<Vec<i32>>().chunks(63)
+                .chain([&[i32::MIN, i32::MAX][..], &[0][..], &[][..]]) {
+                for &v in values {
+                    scalar.esc(v, ceiling).unwrap();
+                }
+                if ceiling == AC_CMAX {
+                    batched.wide_plane(values, &WIDE_Y).unwrap();
+                } else {
+                    batched.wide_plane(values, &WIDE_C).unwrap();
+                }
+            }
+            assert_eq!(scalar.nacc, batched.nacc);
+            assert_eq!(scalar.finish().unwrap()[..], batched.finish().unwrap()[..]);
+        }
     }
 }
 

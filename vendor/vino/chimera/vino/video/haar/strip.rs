@@ -290,20 +290,44 @@ pub(crate) fn colour_block_into(
     y: &[i32; PIXELS],
     block: &mut ColourBlock,
 ) {
-    // Do not reach for SIMD here. An AVX2 in-block Haar is byte-exact but parity-to-slower
-    // once `kernel_fpu_begin`/`end` are paid per block, costing about 18% more CPU on a live
-    // encode. A strip is ~72% entropy coder, which is bit-serial, so even a free transform
-    // caps the whole win near 23%.
-    let (tcr, tcb, ty) = (transform(cr), transform(cb), transform(y));
-    // Quantise band by band. Each band's steps are constants here, so each loop is a fixed
-    // shift with no per-coefficient table load or rounding-mode branch, and vectorises where
-    // the target allows it. The constants restate `quantize`'s and `quantize_chroma_ac`'s
-    // tables; `quant_luma`/`quant_chroma` assert they agree with them in debug builds.
-    // Together the bands cover every position, so every coefficient is overwritten.
-    block.lcr = quant_chroma_plane(&tcr, &mut block.qcr);
-    block.lcb = quant_chroma_plane(&tcb, &mut block.qcb);
-    block.ly = quant_luma_plane(&ty, &mut block.qy);
+    // Text has large flat regions and often no chroma at all. A constant
+    // plane transforms to its original sample at DC and zero everywhere
+    // else. Clear the previous block's ACs even when its last index was zero.
+    let plane = |samples: &[i32; PIXELS], q: &mut [i32; COEFFS], chroma: bool| {
+        if samples[1..] == samples[..PIXELS - 1] {
+            q[0] = quantize_dc_round(usize::from(chroma), samples[0]);
+            q[1..].fill(0);
+            0
+        } else if chroma {
+            quant_chroma_plane(&transform(samples), q)
+        } else {
+            quant_luma_plane(&transform(samples), q)
+        }
+    };
+    block.lcr = plane(cr, &mut block.qcr, true);
+    block.lcb = plane(cb, &mut block.qcb, true);
+    block.ly = plane(y, &mut block.qy, false);
 }
+
+#[cfg(test)]
+#[test]
+fn flat_planes_match_the_transform_after_a_detailed_block() {
+    let mut block = ColourBlock::zeroed();
+    let ramp = core::array::from_fn(|i| (i as i32 - 32) * 64);
+    for v in [-65472, -16320, -32, 0, 32, 16320, 65472] {
+        let flat = [v; PIXELS];
+        colour_block_into(&ramp, &ramp, &ramp, &mut block);
+        colour_block_into(&flat, &ramp, &flat, &mut block);
+        let mut reference = [0; COEFFS];
+        assert_eq!(block.lcr, quant_chroma_plane(&transform(&flat), &mut reference));
+        assert_eq!(block.qcr, reference);
+        assert_eq!(block.lcb, quant_chroma_plane(&transform(&ramp), &mut reference));
+        assert_eq!(block.qcb, reference);
+        assert_eq!(block.ly, quant_luma_plane(&transform(&flat), &mut reference));
+        assert_eq!(block.qy, reference);
+    }
+}
+
 /// Quantise one chroma plane (DC step 64, AC `quantize_chroma_ac`); returns its last
 /// significant AC position. Bands are `<first, end, shift>`.
 #[inline(always)]
