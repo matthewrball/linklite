@@ -720,13 +720,14 @@ pub(crate) static PROFILE_ELLA: DockProfile = DockProfile {
     },
 };
 
-/// Elgato Prompter XL (`17e9:ff20`, Firefly firmware `FflyMoni` 12.4.23): a monitor, not a dock,
-/// with one built-in 1920x1080 panel. Bring-up (session, authentication, control plane) follows
+/// Elgato Prompter XL (`17e9:ff20`) and Elgato Prompter (`17e9:ff1a`), both Firefly firmware
+/// `FflyMoni` 12.4.23: monitors, not docks, with one built-in panel each, 1920x1080 on the XL and
+/// 1024x600 on the Prompter. Bring-up (session, authentication, control plane) follows
 /// Ella with the differences measured against DLM 6.3 and noted where they are made; the pixels
 /// do not use Ella framing at all but the memory-mapped strip lists in `chimera/src/firefly.rs`.
 /// Fields that only Ella framing reads keep Ella's values.
 pub(crate) static PROFILE_FIREFLY: DockProfile = DockProfile {
-    name: "Firefly monitor (Elgato Prompter XL)",
+    name: "Firefly monitor (Elgato Prompter)",
     topology: Topology {
         video_endpoints: [0x02, 0x02, 0x02, 0x02],
         // Pixels and the control plane share EP 0x02, as on Ella.
@@ -735,7 +736,7 @@ pub(crate) static PROFILE_FIREFLY: DockProfile = DockProfile {
     },
     capabilities: Capabilities {
         max_refresh_hz: 75,
-        // The panel's own EDID timing is 152.6 MHz (see `cp/mode.rs`).
+        // The XL panel's own EDID timing is 152.6 MHz (see `cp/mode.rs`), the Prompter's 51.3 MHz.
         max_connector_clock_khz: 165_000,
         pixel_budget: 248_832_000,
         hdr_capable: false,
@@ -778,9 +779,11 @@ pub(crate) static PROFILE_FIREFLY: DockProfile = DockProfile {
         frame_period_ms: 16,
         status_period_ms: 2500,
         stream_pacing: StreamPacing::new(8_000_000, 24_000_000),
-        allocation: Allocation::Fixed {
-            stride: 0x0800,
-            rows: 0x0200,
+        // DLM states stride 0x0800 and 0x0200 rows for the XL's 1920x1080, which is this form with
+        // the device's 3 MiB of memory (`firefly.rs`) as the partition. The Prompter's 1024x600
+        // follows from it (0x0480, 0x038e); no DLM capture of that panel exists to compare with.
+        allocation: Allocation::Derived {
+            bytes: 3 * 1024 * 1024,
         },
     },
     quirks: Quirks {
@@ -953,7 +956,7 @@ pub(crate) static PROFILE_NAVARRO: DockProfile = DockProfile {
 /// Declining a family is deliberate: an unrecognised device that says what it is produces a usable
 /// report, whereas a guessed profile produces a dock reset.
 ///
-/// Firefly is placed for the Elgato Prompter XL, the one Firefly device measured so far.
+/// Firefly is placed for the Elgato Prompter XL and the Elgato Prompter, the two tried so far.
 pub(crate) fn for_family(family: firmware::Family) -> Option<&'static DockProfile> {
     match family {
         firmware::Family::Ella => Some(&PROFILE_ELLA),

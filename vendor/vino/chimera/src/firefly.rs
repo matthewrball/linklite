@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Firefly (Elgato Prompter XL, `17e9:ff20`) video framing.
+//! Firefly (Elgato Prompter XL, `17e9:ff20`, and Elgato Prompter, `17e9:ff1a`) video framing.
 //!
 //! Measured against DisplayLink Manager 6.3 driving a Prompter XL. A Firefly does not take the
 //! Ella-style stream of strip records. It exposes a memory that the host writes into with
@@ -21,7 +21,22 @@
 const CONFIG_HEX: &str = "22008000000000001a000b03040202000200000000000000020000000000000000000000ca0080001c000000c2000d00010000000000000006000000000000001c000000000000007800000000000000f001000000000000e007000000000000c01f000000000000807f00000000000000ff0100000004000000000000000000000000000000000000000000000000000000000000000000030000000000000015000000000000006900000000000000d101000000000000a107000000000000411f000000000000817e00000000000001fd010001fc0300000000000000000000000000000000000000000000000000ca008000e0000000c2000d01010000000000000006000000000000001c000000000000007800000000000000f001000000000000e007000000000000c01f000000000000807f00000000000000ff01000000000000fe070000001000000000000000000000000000000000000000000000000000030000000000000015000000000000006900000000000000d101000000000000a107000000000000411f000000000000817e00000000000001fd01000000000001fa070001f80f000000000000000000000000000000000036008000a40100002e00090214000100000002000000040000000800000010000000200000004000000080000000000100000002000400001e008000d401000016000903090001000000020000000400000008000f0002002a008000ec010000220009040f0001000000020000000400000008000000100000002000000040007f000200";
 
 /// The 1920x1088 mode block (`[0x1a][0x030b]`, layout word `0x1800`) DLM writes ahead of a frame.
+#[cfg(test)]
 const CONTROL_HEX: &str = "1a000b03040202000200800740040018020080074004001800000000";
+
+/// The layout word of the mode block, as DLM states it for the XL's 1920x1088. The Prompter's
+/// 1024x608 drew the same picture with this, `0x0f00` and `0x0d80`, so it is not derived.
+const LAYOUT_WORD: u16 = 0x1800;
+
+/// The mode block DLM writes ahead of a stream's first frame, for a surface of whole strips.
+fn control_block(width: u16, height: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(28);
+    let plane = [0x0002, width, height, LAYOUT_WORD];
+    for word in [0x001a, 0x030b, 0x0204, 0x0002].into_iter().chain(plane).chain(plane).chain([0, 0]) {
+        out.extend_from_slice(&u16::to_le_bytes(word));
+    }
+    out
+}
 
 /// The quantiser table (`[0x52][0x000a]`), identical to the one the encoder quantises with.
 const QUANT_HEX: &str = "52000a000100010000004000400010001000100010001000100010002000200020000100010001001000100004001000100004002000200008000100010001002000200002002000200002004000400004000000";
@@ -276,7 +291,7 @@ pub fn build_frame(base: u32, items: &[Vec<u8>]) -> Frame {
 }
 
 /// Device memory: two 1.5 MiB halves (`0x000000` and `0x180000`), 3 MiB in all. DLM only ever
-/// used the bottom of each half; the whole 3 MiB was exercised on a Prompter XL with this code.
+/// used the bottom of each half; the whole 3 MiB was exercised on both Prompters with this code.
 const MEMORY_END: u32 = 0x0030_0000;
 /// Room for one list (2042 entries) past DLM's data offset in each half.
 const LIST_SLOT: u32 = 0x2000;
@@ -301,7 +316,11 @@ const LOG: [(u32, u32); 2] = [
 /// near the tail are copied forward ahead of need so the space behind them comes free. Nothing a
 /// recent list names is overwritten: writing under the decoder stalls EP 0x02.
 pub struct Memory {
+    /// The surface size in whole strips, which the first frame's mode block states.
+    size: (u16, u16),
     addrs: std::collections::BTreeMap<(u16, u16), u32>,
+    /// The strip stored at each of `addrs`, which is older than the newest one while it is pending.
+    stored: std::collections::BTreeMap<(u16, u16), Vec<u8>>,
     /// Log entries oldest first: `(virtual start, length, position)`; `None` is padding.
     log: std::collections::VecDeque<(u32, u32, Option<(u16, u16)>)>,
     head: u32,
@@ -310,12 +329,6 @@ pub struct Memory {
     pending: std::collections::BTreeSet<(u16, u16)>,
     /// Strip addresses of the most recent lists, newest last.
     history: std::collections::VecDeque<Vec<u32>>,
-}
-
-impl Default for Memory {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 fn log_len() -> u32 {
@@ -335,10 +348,18 @@ const BANK: u32 = 0x0008_0000;
 /// space they vacate is free of every list the device may still read by the next frame.
 const RESERVE: u32 = 0x0004_0000;
 
+/// What a strip that grows while the sweep moves it has to leave, counted once every old copy has
+/// come free. As long as this much comes back, the strip at the tail can always move: it is room
+/// for the largest strips (a few KB) and the padding at a bank's end many times over.
+const SWEEP_FLOOR: u32 = 0x0001_0000;
+
 impl Memory {
-    pub fn new() -> Self {
+    /// An empty memory for a surface of `width` x `height` pixels, both whole strips.
+    pub fn new(width: u16, height: u16) -> Self {
         Self {
+            size: (width, height),
             addrs: Default::default(),
+            stored: Default::default(),
             log: Default::default(),
             head: 0,
             kicks: 0,
@@ -465,28 +486,44 @@ impl Memory {
             // free space a frame), so old copies and the dead space behind the tail come back.
             let window = short.min(self.total_free() / 2).max(RESERVE / 4);
             let mut span = 0u32;
-            let mut near: Vec<(u16, u16)> = Vec::new();
+            // Positions to move, each with the bytes between the tail and its strip. All of those
+            // come free within a few frames: they are dead already or moved just before it.
+            let mut near: Vec<((u16, u16), u32)> = Vec::new();
             for &(start, n, pos) in &self.log {
                 if span >= window {
                     break;
                 }
-                span += n;
                 if let Some(p) = pos {
-                    // A pending position moves as its newest strip, which settles it too.
                     if self.addrs.get(&p) == Some(&phys(start)) {
-                        near.push(p);
+                        near.push((p, span));
                     }
                 }
+                span += n;
             }
-            for pos in near {
-                let Some(item) = all.get(&pos) else { continue };
+            for (pos, behind) in near {
+                let (Some(newest), Some(stored)) = (all.get(&pos), self.stored.get(&pos)) else {
+                    continue;
+                };
+                // A pending position moves as its newest strip, which settles it too, unless that
+                // has grown and would leave less than SWEEP_FLOOR: then the stored strip moves as
+                // it is. A move of equal size gives back what it takes, so the sweep always goes
+                // on; growing strips without this limit once filled the log for good. What comes
+                // back later has to count, because the sweep's own copies keep the space free at
+                // any one moment low, and a strip judged by that alone could wait forever.
+                let comes_free = self.total_free() + behind + stored.len() as u32;
+                let grown = newest.len() > stored.len()
+                    && comes_free < newest.len() as u32 + SWEEP_FLOOR;
+                let item = if grown { stored.clone() } else { newest.clone() };
                 let n = (item.len() as u32 + 3) & !3;
                 let Some(v) = self.place(n, &protected) else { break };
                 let at = phys(v);
-                write(at, item, &mut records);
+                write(at, &item, &mut records);
                 self.addrs.insert(pos, at);
                 self.log.push_back((v, n, Some(pos)));
-                self.pending.remove(&pos);
+                self.stored.insert(pos, item);
+                if !grown {
+                    self.pending.remove(&pos);
+                }
             }
         }
         // New strips, leaving RESERVE free for the next frame's tail copies (the first frame has
@@ -505,6 +542,7 @@ impl Memory {
             let at = phys(v);
             write(at, item, &mut records);
             self.addrs.insert(pos, at);
+            self.stored.insert(pos, item.clone());
             self.log.push_back((v, n, Some(pos)));
             self.pending.remove(&pos);
         }
@@ -515,7 +553,7 @@ impl Memory {
 
         let (header, header_aux, mut list) = if first {
             let base = HALVES[0];
-            let mut header = element(0x0080, base, &hex(CONTROL_HEX));
+            let mut header = element(0x0080, base, &control_block(self.size.0, self.size.1));
             header.extend(element(0x0080, base + QUANT_OFFSET, &hex(QUANT_HEX)));
             let (header, aux) = pad16(header);
             (header, aux, vec![base, base + QUANT_OFFSET])
@@ -582,6 +620,18 @@ mod tests {
     }
 
     #[test]
+    fn mode_block_states_the_panel_size() {
+        assert_eq!(control_block(1920, 1088), hex(CONTROL_HEX));
+        assert_eq!(
+            control_block(1024, 608),
+            hex("1a000b03040202000200000460020018020000046002001800000000")
+        );
+        let mut mem = Memory::new(1024, 608);
+        let frame = mem.frame(&[], &Default::default());
+        assert_eq!(frame.header[8..36], control_block(1024, 608)[..]);
+    }
+
+    #[test]
     fn config_kick_matches_dlm() {
         let record = config_kick_record(&[0x0, 0x1c, 0xe0, 0x1a4, 0x1d4, 0x1ec]);
         assert_eq!(record.len(), 80);
@@ -616,7 +666,7 @@ mod tests {
                 all.insert((y * 16, x * 64), item(x * 64, y * 16, r));
             }
         }
-        let mut mem = Memory::new();
+        let mut mem = Memory::new(1920, 1088);
         let mut ram = vec![0u8; MEMORY_END as usize];
         let mut recent: std::collections::VecDeque<Vec<(u32, u32)>> = Default::default();
         let mut last_list: Vec<(u32, u32)> = Vec::new();
@@ -695,6 +745,101 @@ mod tests {
                 break;
             }
             assert!(frame < 460, "changes never drained");
+        }
+    }
+
+    #[test]
+    fn bursts_of_large_strips_never_wedge_the_memory() {
+        // Desktop strips are a few hundred bytes and noise strips about 3 KB. Going back and forth
+        // between them on the Prompter's 16x38 strips once filled the log until not even the strip
+        // at its tail could move, and the panel kept a stale picture for good.
+        let mut seed = 0x9e37_79b9u32;
+        let mut strips = |least: u32, spread: u32| -> std::collections::BTreeMap<(u16, u16), Vec<u8>> {
+            let mut all = std::collections::BTreeMap::new();
+            for y in (0..608u16).step_by(16) {
+                for x in (0..1024u16).step_by(64) {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let len = ((least + seed % spread) & !3) as usize;
+                    let mut v = vec![(seed >> 24) as u8; len];
+                    v[..2].copy_from_slice(&(len as u16 - 2).to_le_bytes());
+                    v[2..4].copy_from_slice(&[0x01, 0x28]);
+                    v[4..6].copy_from_slice(&x.to_le_bytes());
+                    v[6..8].copy_from_slice(&y.to_le_bytes());
+                    all.insert((y, x), v);
+                }
+            }
+            all
+        };
+        let mut desktop: Vec<_> = (0..8).map(|_| strips(100, 540)).collect();
+        // Half of a scrolling desktop is flat and does not change, so old strips reach the tail.
+        let flat = desktop[0].clone();
+        for all in &mut desktop {
+            all.extend(flat.iter().filter(|((y, _), _)| y % 32 == 0).map(|(k, v)| (*k, v.clone())));
+        }
+        let noise: Vec<_> = (0..8).map(|_| strips(3000, 200)).collect();
+        for stop in [0usize, 27, 30, 31, 40] {
+            let mut mem = Memory::new(1024, 608);
+            let mut last = std::collections::BTreeMap::new();
+            let mut show = |mem: &mut Memory, all: &std::collections::BTreeMap<_, Vec<u8>>| {
+                let changed: Vec<_> = all
+                    .iter()
+                    .filter(|(k, v)| last.get(*k) != Some(*v))
+                    .map(|(k, v)| (*k, v.clone()))
+                    .collect();
+                last = all.clone();
+                mem.frame(&changed, all);
+            };
+            for burst in 0..4 {
+                for n in 0..20 + burst + stop % 7 {
+                    show(&mut mem, &desktop[n % 8]);
+                }
+                for n in 0..10 + stop {
+                    show(&mut mem, &noise[n % 8]);
+                }
+            }
+            show(&mut mem, &desktop[0]);
+            let mut kicks = 0;
+            while mem.has_pending() {
+                mem.frame(&[], &desktop[0]);
+                kicks += 1;
+                assert!(kicks < 100, "stop {stop}: {} strips never found room", mem.pending.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_strip_that_grows_in_a_nearly_full_memory_still_arrives() {
+        // The sweep's own copies keep the free space under RESERVE here. Judged by that alone, the
+        // one strip that grew was moved at its old size on every lap and never shown.
+        for (width, height, len) in [(1024u16, 608u16, 4600usize), (1920, 1088, 1380)] {
+            let strip = |x: u16, y: u16, len: usize| {
+                let mut v = vec![0u8; len];
+                v[..2].copy_from_slice(&(len as u16 - 2).to_le_bytes());
+                v[2..4].copy_from_slice(&[0x01, 0x28]);
+                v[4..6].copy_from_slice(&x.to_le_bytes());
+                v[6..8].copy_from_slice(&y.to_le_bytes());
+                v
+            };
+            let mut all = std::collections::BTreeMap::new();
+            for y in (0..height).step_by(16) {
+                for x in (0..width).step_by(64) {
+                    all.insert((y, x), strip(x, y, len));
+                }
+            }
+            let mut mem = Memory::new(width, height);
+            mem.frame(&[], &all);
+            let at = (height - 16, width - 64);
+            let grown = strip(at.1, at.0, len + 4);
+            all.insert(at, grown.clone());
+            mem.frame(&[(at, grown)], &all);
+            let mut kicks = 0;
+            while mem.has_pending() {
+                mem.frame(&[], &all);
+                kicks += 1;
+                assert!(kicks < 150, "{width}x{height}: the grown strip never arrived");
+            }
         }
     }
 

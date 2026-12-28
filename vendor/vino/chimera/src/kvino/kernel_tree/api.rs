@@ -883,6 +883,19 @@ pub fn set_mode_profile(
             vtotal: 1160,
             flags: CTA_SYNC,
         },
+        // Elgato Prompter (Firefly) native EDID timing, 60.11 Hz.
+        (1024, 600, 60) if dock.profile.is_firefly() => bindings::drm_display_mode {
+            clock: 51_300,
+            hdisplay: 1024,
+            hsync_start: 1064,
+            hsync_end: 1109,
+            htotal: 1344,
+            vdisplay: 600,
+            vsync_start: 603,
+            vsync_end: 613,
+            vtotal: 635,
+            flags: CTA_SYNC,
+        },
         (1280, 720, 60) => bindings::drm_display_mode {
             clock: 74_250,
             hdisplay: 1280,
@@ -1450,6 +1463,29 @@ mod production_builders {
             }
         }
         Ok(())
+    }
+
+    /// The set-mode of both Firefly panels: the XL's as DLM sends it, the Prompter's by the same
+    /// rules from its own EDID timing.
+    #[test]
+    fn firefly_set_mode_follows_the_panel() {
+        let dock = DockProfile::for_family(Family::Firefly).expect("Firefly");
+        let words = |width, height| {
+            let mode = set_mode_profile(dock, 1, 0, width, height, 60).expect("a Firefly mode");
+            let word = |at: usize| u16::from_le_bytes([mode[at], mode[at + 1]]);
+            let geometry: Vec<u16> = (26..50).step_by(2).map(word).collect();
+            (geometry, word(66), word(70))
+        };
+        assert_eq!(
+            words(1920, 1080),
+            (vec![1920, 272, 80, 54, 1080, 80, 3, 6, 0x0400, 60, 0x0800, 0x0200], 0x0800, 15_260)
+        );
+        assert_eq!(
+            words(1024, 600),
+            (vec![1024, 320, 40, 45, 600, 35, 3, 10, 0x0400, 60, 0x0480, 0x038e], 0x0800, 5_130)
+        );
+        // No other family is offered the Prompter's timing.
+        assert!(set_mode_profile(ridge(), 1, 0, 1024, 600, 60).is_err());
     }
 
     /// Every part of the stream a connector opens with has to state the same depth.

@@ -424,7 +424,8 @@ final class DisplayHost {
         return .failed((error as? DisplayCapture.CaptureError)?.description ?? error.localizedDescription)
     }
 
-    /// Waits for the new display's mode list, logs it, and sets the default HiDPI mode: "looks like" half of native.
+    /// Waits for the new display's mode list, logs it, and sets the default mode: HiDPI "looks like" half of native,
+    /// or native 1x on a panel too small for that (`VirtualDisplay.defaultPoints`).
     /// macOS would otherwise pick the largest HiDPI mode ("looks like" 2560x1440 on a 4K panel). Whether the
     /// mode has been recorded already is decided by the controller, not here.
     /// Runs as the display's ledger operation (HeadRuntime). Cancellation (the display is being released) ends the wait
@@ -450,8 +451,8 @@ final class DisplayHost {
         log.info("Display \(display.displayID) modes: \(modes.joined(separator: ", "), privacy: .public)")
 
         guard let defaultMode else {
-            log.error("No HiDPI mode backed by \(native.width)x\(native.height) on display \(display.displayID)")
-            return .failed("no HiDPI mode backed by \(native.width)×\(native.height)")
+            log.error("No default mode backed by \(native.width)x\(native.height) on display \(display.displayID)")
+            return .failed("no default mode backed by \(native.width)×\(native.height)")
         }
         // The last check before the mode changes: a setup cancelled while it was listing modes changes nothing.
         guard !Task.isCancelled else { return .failed("the display was released") }

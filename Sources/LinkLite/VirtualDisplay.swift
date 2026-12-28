@@ -130,12 +130,22 @@ final class VirtualDisplay {
         return (CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode]) ?? []
     }
 
-    /// The default: HiDPI "looks like" half of native (1920x1080 on a 4K panel). Its backing store
-    /// is exactly the panel's native size, so capture is 1:1 and text stays as sharp as it gets.
+    /// The size, in points, a display starts at: HiDPI "looks like" half of native (1920x1080 on a
+    /// 4K panel). On a small panel half is too little for a desktop (512x300 on the 1024x600 Elgato
+    /// Prompter), so anything under 640x360 starts at native 1x instead.
+    nonisolated static func defaultPoints(nativeWidth: UInt32, nativeHeight: UInt32) -> PixelSize {
+        let width = Int(nativeWidth), height = Int(nativeHeight)
+        let scale = max(width, height) / 2 >= 640 && min(width, height) / 2 >= 360 ? 2 : 1
+        return PixelSize(width: width / scale, height: height / scale)
+    }
+
+    /// The default mode, at `defaultPoints`. Its backing store is exactly the panel's native size,
+    /// so capture is 1:1 and text stays as sharp as it gets.
     func defaultMode(nativeWidth: UInt32, nativeHeight: UInt32) -> CGDisplayMode? {
-        availableModes().first {
+        let points = Self.defaultPoints(nativeWidth: nativeWidth, nativeHeight: nativeHeight)
+        return availableModes().first {
             $0.pixelWidth == Int(nativeWidth) && $0.pixelHeight == Int(nativeHeight)
-                && $0.width * 2 == $0.pixelWidth && $0.height * 2 == $0.pixelHeight
+                && $0.width == points.width && $0.height == points.height
         }
     }
 

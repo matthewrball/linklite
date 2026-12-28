@@ -145,6 +145,7 @@ The tradeoff: DisplayLink Manager compresses video on the GPU; LinkLite compress
 | [Dell WD19 and Lenovo ThinkPad 40AN](#dell-wd19-and-lenovo-thinkpad-40an-on-mac) | Experimental: specific firmware and port pairs only, not hardware-tested |
 | [Other DisplayPort MST docks](#other-mst-docks-and-monitors-on-mac) | Experimental, opt-in: requires an existing 3840 × 1080 hardware split across two monitors |
 | Dell D6000 and other DL-6xxx docks | Same protocol family; not individually certified |
+| Elgato Prompter and Prompter XL (DisplayLink "Firefly") | Experimental: tested on one of each |
 | DL-3xxx ("Ella") and DL-7400 ("Navarro") docks | Recognised by the protocol core; untested on macOS |
 | Macs | Apple silicon, macOS 12.3 or later; Intel not supported |
 | Protected (HDCP) video playback | Not supported |

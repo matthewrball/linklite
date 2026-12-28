@@ -31,6 +31,18 @@ const SET_INTERFACE: u8 = 0x0b;
 const GET_DESCRIPTOR: u8 = 0x06;
 /// Shortest gap between Firefly kicks (about 30 a second); see `ControlSession::firefly_present`.
 const FIREFLY_MIN_KICK: Duration = Duration::from_millis(33);
+/// Elgato Prompter, the 1024x600 model. It names itself exactly as the Prompter XL does, so only
+/// the product id tells the two apart.
+const PID_ELGATO_PROMPTER: u16 = 0xff1a;
+
+/// Whether a Firefly's surface has to be mirrored for the prompter glass before it is sent.
+///
+/// The Prompter XL shows what it is sent, so it does. The Prompter mirrors the picture itself, and
+/// mirroring it here as well reads backwards in the glass. `setting` is
+/// `LINKLITE_FIREFLY_MIRROR`: `0` never mirrors, any other value always does.
+fn firefly_mirrors(product: u16, setting: Option<&str>) -> bool {
+    setting.map_or(product != PID_ELGATO_PROMPTER, |value| value != "0")
+}
 
 const STREAM_OPEN: [u8; 64] = [
     0x00, 0x00, 0x1c, 0x00, 0x02, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -82,8 +94,7 @@ pub struct ControlSession {
     /// What this dock is, out of the driver's own profile table: strip size, record framing,
     /// delivery counts, endpoints and every other per-dock fact this session reads.
     profile: DockProfile,
-    /// Mirror the surface left to right. A prompter is read through beam-splitter glass, which
-    /// mirrors it, so a Firefly gets it pre-mirrored; `LINKLITE_FIREFLY_MIRROR=0` shows it as is.
+    /// Mirror the surface left to right before encoding; see [`firefly_mirrors`].
     firefly_mirror: bool,
     keys: SessionKeys,
     wire_seq: u32,
@@ -142,13 +153,13 @@ impl ControlSession {
         // The device names its own family; the driver's profile table says what that family is,
         // and the transport is told only the endpoints that follow. A device whose family the
         // table declines is left alone rather than driven on a guess.
-        let mut placed: Option<DockProfile> = None;
+        let mut placed: Option<(DockProfile, u16)> = None;
         let dock = Dock::open(|family, product| {
             let profile = match family {
                 Some(family) => DockProfile::for_family(family.into()),
                 None => DockProfile::for_product(product),
             }?;
-            placed = Some(profile);
+            placed = Some((profile, product));
             Some(vino_driver::Placement {
                 name: profile.name(),
                 video_endpoints: profile.video_endpoints(),
@@ -156,7 +167,7 @@ impl ControlSession {
             })
         })
         .map_err(|e| format!("open DisplayLink dock: {e}"))?;
-        let profile = placed.expect("a placed device carries its profile");
+        let (profile, product) = placed.expect("a placed device carries its profile");
         // Drive the link as deep as the dock can carry. The depth reaches the dock through the
         // set-mode, the decoder configuration and the codec's escape ceilings, and this is the one
         // place that decides it so those three cannot disagree.
@@ -176,7 +187,10 @@ impl ControlSession {
         Ok(Self {
             dock,
             firefly_mirror: profile.is_firefly()
-                && std::env::var("LINKLITE_FIREFLY_MIRROR").map_or(true, |v| v != "0"),
+                && firefly_mirrors(
+                    product,
+                    std::env::var("LINKLITE_FIREFLY_MIRROR").ok().as_deref(),
+                ),
             profile,
             keys,
             wire_seq,
@@ -189,7 +203,7 @@ impl ControlSession {
             firefly_frames: 0,
             firefly_strips: std::collections::BTreeMap::new(),
             firefly_last_kick: None,
-            firefly_memory: crate::firefly::Memory::new(),
+            firefly_memory: crate::firefly::Memory::new(0, 0),
             firefly_refresh_owed: false,
             frame_seq: [0; MAX_CONNECTORS],
             scanout: core::array::from_fn(|_| crate::scanout::HeadScanout::new(profile)),
@@ -540,7 +554,8 @@ impl ControlSession {
         self.frame_seq[head_index] = 0;
         // A Firefly takes memory-mapped strip lists instead of Ella framing; see `crate::firefly`.
         if self.firefly_native() {
-            self.firefly_open(head, &video_key, &video_nonce)?;
+            let size = (padded_width as u16, padded_height as u16);
+            self.firefly_open(head, &video_key, &video_nonce, size)?;
             self.mode_active[head_index] = true;
             self.scanout[head_index].owe_keyframe();
             return Ok(true);
@@ -639,8 +654,8 @@ impl ControlSession {
         if head_index >= self.connectors() {
             return Err(format!("invalid Vino head {head}"));
         }
-        // A prompter is read through its beam-splitter glass, which mirrors left and right, so a
-        // Firefly gets the surface pre-mirrored (`LINKLITE_FIREFLY_MIRROR=0` to show it as is).
+        // A prompter is read in its beam-splitter glass, which mirrors left and right, so a
+        // Firefly that does not allow for that itself gets the surface pre-mirrored.
         let mirrored;
         let mirrored_dirty: Vec<(usize, usize, usize, usize)>;
         let (rgb, dirty) = if self.firefly_mirror && width > 0 && height > 0 {
@@ -1000,8 +1015,15 @@ impl ControlSession {
     }
 
     /// Open a Firefly stream the way DLM does: the sealed opener and decoder configuration, the
-    /// announce, then the record that lists and runs the configuration.
-    fn firefly_open(&mut self, head: u8, key: &[u8; 16], nonce: &[u8; 8]) -> Result<(), String> {
+    /// announce, then the record that lists and runs the configuration. `size` is the surface in
+    /// whole strips.
+    fn firefly_open(
+        &mut self,
+        head: u8,
+        key: &[u8; 16],
+        nonce: &[u8; 8],
+        size: (u16, u16),
+    ) -> Result<(), String> {
         let mut random = [0u8; 10];
         kvino::rng::fill(&mut random);
         let opener = crate::firefly::opener_body(&random);
@@ -1019,7 +1041,7 @@ impl ControlSession {
         }
         self.firefly_frames = 0;
         self.firefly_strips.clear();
-        self.firefly_memory = crate::firefly::Memory::new();
+        self.firefly_memory = crate::firefly::Memory::new(size.0, size.1);
         Ok(())
     }
 
@@ -1885,6 +1907,17 @@ fn prefix_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_prompter_that_mirrors_itself_is_sent_the_surface_as_is() {
+        const PROMPTER_XL: u16 = 0xff20;
+        assert!(firefly_mirrors(PROMPTER_XL, None));
+        assert!(!firefly_mirrors(PID_ELGATO_PROMPTER, None));
+        for product in [PROMPTER_XL, PID_ELGATO_PROMPTER] {
+            assert!(!firefly_mirrors(product, Some("0")));
+            assert!(firefly_mirrors(product, Some("1")));
+        }
+    }
 
     #[test]
     fn frame_transfer_chunks_match_contiguous_wire_stream() {

@@ -4,6 +4,19 @@ All notable changes to LinkLite are documented here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Added (experimental)
+
+- Elgato Prompter support (the 1024 × 600 model, alongside the Prompter XL). It mirrors the picture for its glass by itself, so LinkLite sends it unmirrored. Tested on one Prompter.
+
+### Changed
+
+- A display too small to halve starts at its native size instead of HiDPI: the Prompter starts at 1024 × 600, not 512 × 300. Displays of 1280 × 720 and larger start as before.
+- `LINKLITE_FIREFLY_MIRROR=1` now forces mirroring on, as `0` turns it off.
+
+### Fixed
+
+- After bursts of full-screen motion a Prompter could keep a stale picture until LinkLite reconnected, because the device memory filled up and no strip could move. Found on the Prompter; the Prompter XL uses the same code and has not been retested.
+
 ## [0.3.21] - 2026-12-12
 
 ### Added (experimental)
