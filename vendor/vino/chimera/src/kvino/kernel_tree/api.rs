@@ -785,6 +785,20 @@ pub fn encode_strip(
     sx: usize,
     sy: usize,
 ) -> Result<Vec<u8>> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if !dock.ten_bit {
+        return Ok(video::haar::colour_strip_rgb8_neon(
+            dock.geometry(),
+            width,
+            rgb,
+            sx,
+            sy,
+            false,
+            None,
+            None,
+        )?
+        .into_vec());
+    }
     let mut px = RgbRows {
         ten_bit: dock.ten_bit,
         width,
@@ -793,14 +807,135 @@ pub fn encode_strip(
     Ok(video::haar::colour_strip_at(dock.geometry(), sx, sy, &mut px)?.into_vec())
 }
 
+/// Encode one Firefly strip directly into its word-padded `[u16 len][body][pad4]` item.
+/// When `mirror` is true, reads pixels horizontally mirrored without a separate mirror surface.
+pub(crate) fn encode_firefly_strip(
+    dock: DockProfile,
+    width: usize,
+    rgb: &[u8],
+    sx: usize,
+    sy: usize,
+    mirror: bool,
+    motion: bool,
+) -> Result<Vec<u8>> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if !dock.ten_bit {
+        let geom = dock.geometry();
+        let max_body = Some(crate::firefly::MAX_STRIP_BODY);
+        if !motion {
+            match video::haar::colour_strip_rgb8_neon(geom, width, rgb, sx, sy, mirror, None, max_body) {
+                Ok(item) => return Ok(item.into_vec()),
+                Err(e) if e == kernel::error::code::EOVERFLOW => {}
+                Err(e) => return Err(e),
+            }
+        }
+        match video::haar::colour_strip_rgb8_neon(
+            geom,
+            width,
+            rgb,
+            sx,
+            sy,
+            mirror,
+            Some((18, 6)),
+            max_body,
+        ) {
+            Ok(item) => return Ok(item.into_vec()),
+            Err(e) if e == kernel::error::code::EOVERFLOW => {}
+            Err(e) => return Err(e),
+        }
+        // Pathological noise exceeded MAX_STRIP_BODY even after motion trimming; fall back to
+        // progressive band dropping.
+        return crate::firefly::strip_item(&motion_strip_fallback(dock, width, rgb, sx, sy, mirror)?);
+    }
+    if !motion {
+        let body = encode_strip_maybe_mirrored(dock, width, rgb, sx, sy, mirror)?;
+        if body.len() <= crate::firefly::MAX_STRIP_BODY {
+            return crate::firefly::strip_item(&body);
+        }
+    }
+    let body = motion_strip_fallback(dock, width, rgb, sx, sy, mirror)?;
+    crate::firefly::strip_item(&body)
+}
+
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    allow(dead_code)
+)]
+fn encode_strip_maybe_mirrored(
+    dock: DockProfile,
+    width: usize,
+    rgb: &[u8],
+    sx: usize,
+    sy: usize,
+    mirror: bool,
+) -> Result<Vec<u8>> {
+    if !mirror {
+        return encode_strip(dock, width, rgb, sx, sy);
+    }
+    let mut px = |x: usize, y: usize| {
+        let i = (y * width + (width - 1 - x)) * 3;
+        (
+            widen(dock.ten_bit, rgb[i]),
+            widen(dock.ten_bit, rgb[i + 1]),
+            widen(dock.ten_bit, rgb[i + 2]),
+        )
+    };
+    Ok(video::haar::colour_strip_at(dock.geometry(), sx, sy, &mut px)?.into_vec())
+}
+
 /// Firefly motion pass. Keep the average colour of each block and strong
 /// edges, but discard small AC coefficients before the ordinary entropy coder.
 /// The sink still uses the same quantiser table and bitstream syntax.
+#[allow(dead_code)]
 pub(crate) fn motion_strip(
-    dock: DockProfile, width: usize, rgb: &[u8], sx: usize, sy: usize,
+    dock: DockProfile,
+    width: usize,
+    rgb: &[u8],
+    sx: usize,
+    sy: usize,
 ) -> Result<Vec<u8>> {
-    let mut px = RgbRows { ten_bit: dock.ten_bit, width, rgb };
-    let mut blocks = video::haar::colour_strip_blocks(dock.geometry(), sx, sy, &mut px)?;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if !dock.ten_bit {
+        let body = video::haar::colour_strip_rgb8_neon(
+            dock.geometry(),
+            width,
+            rgb,
+            sx,
+            sy,
+            false,
+            Some((18, 6)),
+            None,
+        )?
+        .into_vec();
+        if body.len() <= crate::firefly::MAX_STRIP_BODY {
+            return Ok(body);
+        }
+    }
+    motion_strip_fallback(dock, width, rgb, sx, sy, false)
+}
+
+fn motion_strip_fallback(
+    dock: DockProfile,
+    width: usize,
+    rgb: &[u8],
+    sx: usize,
+    sy: usize,
+    mirror: bool,
+) -> Result<Vec<u8>> {
+    let mut blocks = if mirror {
+        let mut px = |x: usize, y: usize| {
+            let i = (y * width + (width - 1 - x)) * 3;
+            (
+                widen(dock.ten_bit, rgb[i]),
+                widen(dock.ten_bit, rgb[i + 1]),
+                widen(dock.ten_bit, rgb[i + 2]),
+            )
+        };
+        video::haar::colour_strip_blocks(dock.geometry(), sx, sy, &mut px)?
+    } else {
+        let mut px = RgbRows { ten_bit: dock.ten_bit, width, rgb };
+        video::haar::colour_strip_blocks(dock.geometry(), sx, sy, &mut px)?
+    };
     for block in blocks.iter_mut() {
         if block.ly >= 4 { block.ly = trim_ac(&mut block.qy, 18); }
         if block.lcr >= 4 { block.lcr = trim_ac(&mut block.qcr, 6); }
@@ -1980,6 +2115,155 @@ mod production_builders {
                     }
                 }
                 check(coder, &want)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn neon_rejects_truncated_or_overflowing_strip_offsets() {
+        let dock = DockProfile::named("firefly").unwrap();
+        let (w, h) = dock.strip_dims();
+        let rgb = vec![0; w * h * 3];
+        assert!(encode_strip(dock, w, &rgb[1..], 0, 0).is_err());
+        assert!(encode_strip(dock, w, &rgb, usize::MAX, 0).is_err());
+        assert!(encode_strip(dock, w, &rgb, 0, usize::MAX).is_err());
+    }
+
+    /// The fused 8-bit NEON strip encoder (standard, motion-trimmed, mirrored, and direct
+    /// Firefly items) emits bytes identical to the portable `i32` encoder across all 8-bit dock
+    /// geometries and extreme/patterned inputs.
+    #[test]
+    fn fused_neon_rgb8_matches_portable_strip_encoder() -> Result {
+        let mut next = xorshift(0x0123_4567_89ab_cdef);
+        let docks = [
+            DockProfile::for_family(Family::Ella).unwrap(),
+            DockProfile::for_family(Family::Ridge).unwrap(),
+            DockProfile::for_family(Family::Navarro).unwrap(),
+            DockProfile::named("firefly").unwrap(),
+        ];
+        for dock in docks {
+            let (sw, sh) = dock.strip_dims();
+            let (w, h) = (sw * 3, sh * 2);
+            let mut patterns: Vec<Vec<u8>> = vec![
+                vec![0u8; w * h * 3],
+                vec![255u8; w * h * 3],
+                (0..w * h).flat_map(|i| [(i % 256) as u8, 0, 255]).collect(),
+                (0..w * h).flat_map(|i| [0, 255, ((i * 7) % 256) as u8]).collect(),
+                (0..w * h)
+                    .flat_map(|i| {
+                        let v = if (i % w) % 5 < 2 { 255 } else { 0 };
+                        [v, v, v]
+                    })
+                    .collect(),
+                (0..w * h * 3).map(|_| (next() & 0xff) as u8).collect(),
+            ];
+            // Checkerboard of extremes to exercise max positive/negative chroma and luma ACs.
+            patterns.push(
+                (0..w * h)
+                    .flat_map(|i| {
+                        let (x, y) = (i % w, i / w);
+                        if (x + y) % 2 == 0 { [255, 0, 255] } else { [0, 255, 0] }
+                    })
+                    .collect(),
+            );
+            for rgb in &patterns {
+                let mirrored: Vec<u8> = rgb
+                    .chunks_exact(w * 3)
+                    .flat_map(|r| r.chunks_exact(3).rev().flatten().copied())
+                    .collect();
+                for sy in (0..h).step_by(sh) {
+                    for sx in (0..w).step_by(sw) {
+                        // Standard encode_strip vs portable colour_strip_at.
+                        let mut px = RgbRows { ten_bit: false, width: w, rgb };
+                        let portable =
+                            video::haar::colour_strip_at(dock.geometry(), sx, sy, &mut px)?.into_vec();
+                        assert_eq!(encode_strip(dock, w, rgb, sx, sy)?, portable);
+
+                        if dock.is_firefly() {
+                            for motion in [false, true] {
+                                // Unmirrored Firefly item vs portable fallback.
+                                let expected_unm = if !motion && portable.len() <= crate::firefly::MAX_STRIP_BODY {
+                                    crate::firefly::strip_item(&portable)?
+                                } else {
+                                    crate::firefly::strip_item(&motion_strip_fallback(dock, w, rgb, sx, sy, false)?)?
+                                };
+                                assert_eq!(
+                                    encode_firefly_strip(dock, w, rgb, sx, sy, false, motion)?,
+                                    expected_unm,
+                                );
+                                // Inline mirrored Firefly item vs explicit mirrored surface.
+                                let mut mpx = RgbRows { ten_bit: false, width: w, rgb: &mirrored };
+                                let mport = video::haar::colour_strip_at(dock.geometry(), sx, sy, &mut mpx)?.into_vec();
+                                let expected_mir = if !motion && mport.len() <= crate::firefly::MAX_STRIP_BODY {
+                                    crate::firefly::strip_item(&mport)?
+                                } else {
+                                    crate::firefly::strip_item(&motion_strip_fallback(dock, w, &mirrored, sx, sy, false)?)?
+                                };
+                                assert_eq!(
+                                    encode_firefly_strip(dock, w, rgb, sx, sy, true, motion)?,
+                                    expected_mir,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Table-driven `write_strip_main` matches individual `colour_sync_unit` and `esc` calls for
+    /// both Wide and Narrow codebooks at every bit alignment, including out-of-range saturation.
+    #[test]
+    fn write_strip_main_matches_individual_sync_and_dc_codes() -> Result {
+        use video::haar::{Bits, Depth};
+        use video_arm::CodeTables;
+        let mut next = xorshift(0xfedc_ba98_7654_3210);
+        for coding in [CodeTables::Wide, CodeTables::Narrow] {
+            for depth in [Depth::Eight, Depth::Ten] {
+                for lead in [0u32, 1, 7, 15, 31, 47, 61, 63] {
+                    let mut fast = Bits::over(KVec::new(), coding);
+                    let mut slow = Bits::over(KVec::new(), coding);
+                    for _ in 0..lead {
+                        fast.esc(0, 10)?;
+                        slow.esc(0, 10)?;
+                    }
+                    let mut lasts = [(0usize, 0usize, 0usize); 16];
+                    let mut dcs = [(0i32, 0i32, 0i32); 16];
+                    for i in 0..16 {
+                        lasts[i] = (
+                            (next() % 64) as usize,
+                            (next() % 64) as usize,
+                            (next() % 64) as usize,
+                        );
+                        dcs[i] = match i {
+                            0 => (0, 0, 0),
+                            1 => (0, 0, 0),
+                            2 => (1500, -1500, 4092),
+                            3 => (-1500, 1500, -4092),
+                            _ => (
+                                (next() % 1025) as i32 - 512,
+                                (next() % 1025) as i32 - 512,
+                                (next() % 2049) as i32 - 1024,
+                            ),
+                        };
+                    }
+                    fast.write_strip_main(&lasts, &dcs, depth)?;
+                    for &(lcr, lcb, ly) in &lasts {
+                        slow.colour_sync_unit(lcr, lcb, ly)?;
+                    }
+                    let dc_cmax = depth.dc_cmax();
+                    let (mut pcr, mut pcb, mut py) = (0, 0, 0);
+                    for &(cr, cb, yv) in &dcs {
+                        slow.esc(cr - pcr, dc_cmax)?;
+                        slow.esc(cb - pcb, dc_cmax)?;
+                        slow.esc(yv - py, dc_cmax)?;
+                        (pcr, pcb, py) = (cr, cb, yv);
+                    }
+                    assert_eq!(fast.finish()?[..], slow.finish()?[..]);
+                }
             }
         }
         Ok(())

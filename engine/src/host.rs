@@ -448,42 +448,56 @@ impl Shared {
         let work = |(ty, band, hashes, changed, previous, newly): &mut Band<'_>| {
             let y0 = *ty * a.strip_h;
             let rows = a.strip_h.min(height.saturating_sub(y0));
-            if let Some(old) = previous.as_deref() {
+            let cand_row = &candidates[*ty * tiles_x..(*ty + 1) * tiles_x];
+            if let Some(old) = previous.as_deref_mut() {
+                let all_candidates = cand_row.iter().all(|&c| c);
                 // SCK often labels a complete window dirty for a tiny change.
-                // Skip matching bands with a single contiguous comparison.
-                if stride == width * 4 && old == &bgra[y0 * stride..][..old.len()] {
+                // Skip matching bands with a single contiguous comparison when all strips are
+                // candidates and stride is tight.
+                if all_candidates && stride == width * 4 && old == &bgra[y0 * stride..][..old.len()] {
                     return;
                 }
+                // Walk row-major (`dy` outer, `tx` inner) so BGRA, previous_bgra, and RGB
+                // stream linearly through L1/L2 instead of striding across 16 rows per strip.
+                for dy in 0..rows {
+                    let src_row = &bgra[(y0 + dy) * stride..][..width * 4];
+                    let old_row = &mut old[dy * width * 4..][..width * 4];
+                    if all_candidates && old_row == src_row {
+                        continue;
+                    }
+                    let dst_row = &mut band[dy * a.padded_width * 3..];
+                    for tx in 0..tiles_x {
+                        if !cand_row[tx] {
+                            continue;
+                        }
+                        let x0 = tx * a.strip_w;
+                        let cols = a.strip_w.min(width - x0);
+                        let source = &src_row[x0 * 4..][..cols * 4];
+                        let dest = &mut old_row[x0 * 4..][..cols * 4];
+                        let target = &mut dst_row[x0 * 3..][..cols * 3];
+                        if bgra_diff_copy_to_rgb(target, dest, source) && !changed[tx] {
+                            changed[tx] = true;
+                            *newly += 1;
+                        }
+                    }
+                }
+                return;
             }
             for tx in 0..tiles_x {
-                if !candidates[*ty * tiles_x + tx] {
+                if !cand_row[tx] {
                     continue;
                 }
                 let x0 = tx * a.strip_w;
                 let cols = a.strip_w.min(width - x0);
-                if previous.is_none() {
-                    let hash = bgra_strip_hash(bgra, stride, x0, y0, cols, rows);
-                    if hash == hashes[tx] {
-                        continue;
-                    }
-                    hashes[tx] = hash;
+                let hash = bgra_strip_hash(bgra, stride, x0, y0, cols, rows);
+                if hash == hashes[tx] {
+                    continue;
                 }
-                let mut different = false;
+                hashes[tx] = hash;
                 for dy in 0..rows {
                     let source = &bgra[(y0 + dy) * stride + x0 * 4..][..cols * 4];
-                    if let Some(old) = previous.as_deref_mut() {
-                        let dest = &mut old[(dy * width + x0) * 4..][..cols * 4];
-                        if dest == source {
-                            continue;
-                        }
-                        dest.copy_from_slice(source);
-                    }
                     let target = &mut band[dy * a.padded_width * 3 + x0 * 3..][..cols * 3];
                     bgra_to_rgb(target, source);
-                    different = true;
-                }
-                if !different {
-                    continue;
                 }
                 if !changed[tx] {
                     changed[tx] = true;
@@ -491,8 +505,13 @@ impl Shared {
                 }
             }
         };
-        // A few bands (a cursor blink, a typed character) are cheaper than waking a worker.
-        let threads = if bands.len() < 4 { 1 } else { STREAMING_THREADS };
+        // Scale worker count to band volume: 2 threads cover 1080p (68 bands, 7.9 MiB) with
+        // minimal wakeup overhead while saturating P-core memory bandwidth; 4K fans out further.
+        let threads = if bands.len() < 16 {
+            1
+        } else {
+            (bands.len() / 24).clamp(1, STREAMING_THREADS)
+        };
         vino_chimera::pool::for_each_mut(&mut bands, threads, |_, band| work(band));
         let newly: usize = bands.iter().map(|band| band.5).sum();
         drop(bands);
@@ -582,9 +601,10 @@ impl Shared {
             mailbox.all_changed = false;
             return Some(None);
         }
-        // Runs of changed strips along each strip row become one rectangle each.
+        // Runs of changed strips along each strip row become one rectangle each, merging
+        // consecutive full-width bands into one contiguous copy and rect.
         let row = a.padded_width * 3;
-        let mut rects = Vec::new();
+        let mut rects: Vec<Rect> = Vec::new();
         for (ty, changed) in mailbox.changed.chunks_mut(tiles_x).enumerate() {
             let mut tx = 0;
             while tx < tiles_x {
@@ -599,14 +619,27 @@ impl Shared {
                 }
                 let (x0, x1) = (start * a.strip_w, tx * a.strip_w);
                 let (y0, y1) = (ty * a.strip_h, (ty + 1) * a.strip_h);
-                for y in y0..y1 {
-                    let span = y * row + x0 * 3..y * row + x1 * 3;
+                if x0 == 0 && x1 == a.padded_width {
+                    let span = y0 * row..y1 * row;
                     match &mailbox.gamma {
                         None => shadow[span.clone()].copy_from_slice(&mailbox.surface[span]),
                         Some(lut) => apply_gamma(&mut shadow[span.clone()], &mailbox.surface[span], lut),
                     }
+                    if let Some(last) = rects.last_mut().filter(|r| r.0 == 0 && r.2 == x1 && r.3 == y0) {
+                        last.3 = y1;
+                    } else {
+                        rects.push((x0, y0, x1, y1));
+                    }
+                } else {
+                    for y in y0..y1 {
+                        let span = y * row + x0 * 3..y * row + x1 * 3;
+                        match &mailbox.gamma {
+                            None => shadow[span.clone()].copy_from_slice(&mailbox.surface[span]),
+                            Some(lut) => apply_gamma(&mut shadow[span.clone()], &mailbox.surface[span], lut),
+                        }
+                    }
+                    rects.push((x0, y0, x1, y1));
                 }
-                rects.push((x0, y0, x1, y1));
             }
         }
         mailbox.changed_count = 0;
@@ -705,6 +738,68 @@ fn apply_gamma(dst: &mut [u8], src: &[u8], lut: &[[u8; 256]; 3]) {
     }
     let mut chunks: Vec<(&mut [u8], &[u8])> = dst.chunks_mut(CHUNK_BYTES).zip(src.chunks(CHUNK_BYTES)).collect();
     vino_chimera::pool::for_each_mut(&mut chunks, STREAMING_THREADS, |_, (d, s)| serial(d, s));
+}
+
+/// Compare `src` against `old` (both BGRA, equal length). For any differing pixels, update `old`
+/// and convert to packed RGB888 in `rgb`. Returns whether any pixel differed.
+#[inline]
+fn bgra_diff_copy_to_rgb(rgb: &mut [u8], old: &mut [u8], src: &[u8]) -> bool {
+    debug_assert_eq!(old.len(), src.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let mut any_diff = false;
+        let mut done = 0usize;
+        let mut rgb_chunks = rgb.chunks_exact_mut(48);
+        let mut old_chunks = old.chunks_exact_mut(64);
+        let mut src_chunks = src.chunks_exact(64);
+        for ((r, o), s) in (&mut rgb_chunks).zip(&mut old_chunks).zip(&mut src_chunks) {
+            // SAFETY: AArch64 baseline has NEON; slices are exactly 64, 64, and 48 bytes.
+            unsafe {
+                let sp = s.as_ptr();
+                let op = o.as_mut_ptr();
+                let s0 = vld1q_u8(sp);
+                let s1 = vld1q_u8(sp.add(16));
+                let s2 = vld1q_u8(sp.add(32));
+                let s3 = vld1q_u8(sp.add(48));
+                let o0 = vld1q_u8(op);
+                let o1 = vld1q_u8(op.add(16));
+                let o2 = vld1q_u8(op.add(32));
+                let o3 = vld1q_u8(op.add(48));
+                let diff = vorrq_u8(
+                    vorrq_u8(veorq_u8(s0, o0), veorq_u8(s1, o1)),
+                    vorrq_u8(veorq_u8(s2, o2), veorq_u8(s3, o3)),
+                );
+                if vmaxvq_u32(vreinterpretq_u32_u8(diff)) != 0 {
+                    vst1q_u8(op, s0);
+                    vst1q_u8(op.add(16), s1);
+                    vst1q_u8(op.add(32), s2);
+                    vst1q_u8(op.add(48), s3);
+                    let bgra = vld4q_u8(sp);
+                    vst3q_u8(r.as_mut_ptr(), uint8x16x3_t(bgra.2, bgra.1, bgra.0));
+                    any_diff = true;
+                }
+            }
+            done += 16;
+        }
+        let rem_src = &src[done * 4..];
+        let rem_old = &mut old[done * 4..];
+        if !rem_src.is_empty() && rem_old != rem_src {
+            rem_old.copy_from_slice(rem_src);
+            bgra_to_rgb_scalar(&mut rgb[done * 3..], rem_src);
+            any_diff = true;
+        }
+        any_diff
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        if old == src {
+            return false;
+        }
+        old.copy_from_slice(src);
+        bgra_to_rgb_scalar(rgb, src);
+        true
+    }
 }
 
 /// Convert BGRA pixels to packed RGB888, `min(rgb.len() / 3, bgra.len() / 4)` of them.
@@ -1594,6 +1689,77 @@ mod tests {
         // Ridge strips are 64x16: 4K needs no padding, an odd size rounds up on both axes.
         assert_eq!(padded(ridge, 3840, 2160), (3840, 2160));
         assert_eq!(padded(ridge, 65, 17), (128, 32));
+    }
+
+    #[test]
+    fn bgra_diff_copy_to_rgb_matches_scalar_and_tracks_changes() {
+        let mut next = 0x51a7_293du32;
+        let mut rnd = || {
+            next = next.wrapping_mul(1664525).wrapping_add(1013904223);
+            (next >> 24) as u8
+        };
+        for pixels in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+            let src: Vec<u8> = (0..pixels * 4).map(|_| rnd()).collect();
+            let mut old = src.clone();
+            let mut rgb = vec![0x55u8; pixels * 3];
+            assert!(!bgra_diff_copy_to_rgb(&mut rgb, &mut old, &src));
+            assert!(rgb.iter().all(|&b| b == 0x55));
+
+            // Flip every individual byte in turn and verify exact old/rgb update.
+            for byte_idx in 0..pixels * 4 {
+                let mut mutated = src.clone();
+                mutated[byte_idx] ^= 0x81;
+                let mut old_cur = src.clone();
+                let mut got_rgb = vec![0u8; pixels * 3];
+                bgra_to_rgb_scalar(&mut got_rgb, &src);
+                assert!(bgra_diff_copy_to_rgb(&mut got_rgb, &mut old_cur, &mutated));
+                assert_eq!(old_cur, mutated, "pixels {pixels} byte {byte_idx}");
+                let mut want_rgb = vec![0u8; pixels * 3];
+                bgra_to_rgb_scalar(&mut want_rgb, &mutated);
+                assert_eq!(got_rgb, want_rgb, "pixels {pixels} byte {byte_idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn take_frame_merges_full_width_bands_without_losing_pixels() {
+        let shared = Shared::new();
+        let a = Accepting {
+            width: 128,
+            height: 48,
+            padded_width: 128,
+            padded_height: 48,
+            strip_w: 64,
+            strip_h: 16,
+            firefly: true,
+        };
+        shared.open(0, a);
+        let stride = a.width * 4;
+        let mut bgra = vec![0u8; stride * a.height];
+        let mut shadow = Vec::new();
+        shared.submit_frame(0, &bgra, stride, a.width, a.height, [(0, 0, a.width, a.height)]);
+        assert_eq!(shared.take_frame(0, &mut shadow), Some(None));
+
+        // Change bands 0 and 1 across the full width, leave band 2 untouched.
+        for y in 0..32 {
+            for x in 0..a.width {
+                let p = y * stride + x * 4;
+                bgra[p] = (x & 255) as u8;
+                bgra[p + 1] = (y * 5) as u8;
+                bgra[p + 2] = 0xc3;
+                bgra[p + 3] = 0xff;
+            }
+        }
+        shared.submit_frame(0, &bgra, stride, a.width, a.height, [(0, 0, a.width, a.height)]);
+        let rects = shared.take_frame(0, &mut shadow).unwrap().unwrap();
+        assert_eq!(rects, vec![(0, 0, 128, 32)]);
+        for y in 0..a.height {
+            for x in 0..a.width {
+                let p = (y * a.padded_width + x) * 3;
+                let s = y * stride + x * 4;
+                assert_eq!(&shadow[p..p + 3], &[bgra[s + 2], bgra[s + 1], bgra[s]]);
+            }
+        }
     }
 
     #[test]

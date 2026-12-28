@@ -148,6 +148,21 @@ impl HeadScanout {
         rgb: &[u8],
         dirty: Option<&[(usize, usize, usize, usize)]>,
     ) -> Plan {
+        self.plan_dirty_mirrored(w_pad, h_pad, rgb, dirty, false)
+    }
+
+    /// [`HeadScanout::plan_dirty`] with optional horizontal mirroring: when `mirror` is true,
+    /// `rgb` is the unmirrored surface while `dirty` and the returned plan are in mirrored
+    /// coordinates. Strip `(tx, ty)` hashes the unmirrored source strip `(tiles_x - 1 - tx, ty)`,
+    /// avoiding a full-surface mirror copy.
+    pub(crate) fn plan_dirty_mirrored(
+        &mut self,
+        w_pad: usize,
+        h_pad: usize,
+        rgb: &[u8],
+        dirty: Option<&[(usize, usize, usize, usize)]>,
+        mirror: bool,
+    ) -> Plan {
         let (strip_w, strip_h) = self.dock.strip_dims();
         let tiles_x = w_pad / strip_w;
         let tiles_y = h_pad / strip_h;
@@ -167,9 +182,9 @@ impl HeadScanout {
 
         self.pending = match dirty {
             Some(rects) if !self.keyframe_owed => {
-                strip_hashes_within(rgb, w_pad, h_pad, strip_w, strip_h, &self.hashes, rects)
+                strip_hashes_within(rgb, w_pad, h_pad, strip_w, strip_h, &self.hashes, rects, mirror)
             }
-            _ => strip_hashes(rgb, w_pad, h_pad, strip_w, strip_h),
+            _ => strip_hashes(rgb, w_pad, h_pad, strip_w, strip_h, mirror),
         };
         if self.keyframe_owed {
             return Plan::Keyframe;
@@ -198,26 +213,41 @@ impl HeadScanout {
     /// Firefly addresses individual strips, so consume the exact change mask even
     /// when the rectangle list would overflow. The session retains the latest
     /// encoded item until it reaches device memory, including across repaints.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn firefly_items(&self, plan: &Plan, rgb: &[u8], motion: bool) -> Result<Vec<Vec<u8>>, crate::kshim::Error> {
+        let (_, indexed) = self.firefly_indexed_items(plan, rgb, motion, false)?;
+        Ok(indexed.into_iter().map(|(_, item)| item).collect())
+    }
+
+    /// [`HeadScanout::firefly_items`] with optional inline horizontal mirroring of `rgb`,
+    /// returning `(strip_slot, encoded_item)` pairs in row-major slot order plus the total
+    /// strip count so the session can index its strip table directly without a BTreeMap.
+    pub(crate) fn firefly_indexed_items(
+        &self,
+        plan: &Plan,
+        rgb: &[u8],
+        motion: bool,
+        mirror: bool,
+    ) -> Result<(usize, Vec<(usize, Vec<u8>)>), crate::kshim::Error> {
         let (w, h) = self.dock.strip_dims();
         let cols = self.w_pad / w;
+        let total = self.pending.len();
         let mut work: Vec<_> = self.pending.iter().enumerate()
             .filter(|&(i, hash)| *plan == Plan::Keyframe || *hash != self.hashes[i])
             .map(|(i, _)| (i, None)).collect();
-        par_for_each_mut(&mut work, crate::pool::threads(), |_, (i, slot)| {
+        // Scale worker count to actual strip work: each fused NEON strip takes only ~1-4 us,
+        // so waking 19 threads for 100-500 strips spends more CPU in pthread wakeup/mutex
+        // contention than in encoding.
+        let threads = (work.len() / 192).clamp(1, crate::pool::threads().min(12));
+        par_for_each_mut(&mut work, threads, |_, (i, slot)| {
             let (x, y) = (*i % cols * w, *i / cols * h);
-            *slot = Some((|| {
-                if !motion {
-                    let body = kvino::encode_strip(self.dock, self.w_pad, rgb, x, y)?;
-                    if body.len() <= crate::firefly::MAX_STRIP_BODY {
-                        return crate::firefly::strip_item(&body);
-                    }
-                }
-                let body = kvino::motion_strip(self.dock, self.w_pad, rgb, x, y)?;
-                crate::firefly::strip_item(&body)
-            })());
+            *slot = Some(kvino::encode_firefly_strip(self.dock, self.w_pad, rgb, x, y, mirror, motion));
         });
-        work.into_iter().map(|(_, item)| item.expect("strip encoded")).collect()
+        let items: Result<Vec<(usize, Vec<u8>)>, crate::kshim::Error> = work
+            .into_iter()
+            .map(|(i, item)| Ok((i, item.expect("strip encoded")?)))
+            .collect();
+        Ok((total, items?))
     }
 
     /// Encode the strips `plan` selects into EP08 records, reusing bodies that are still current.
@@ -311,23 +341,86 @@ impl HeadScanout {
 /// position-dependent seed; the driver uses xxh64 for the same purpose. What matters is that two
 /// different strips of pixels are overwhelmingly unlikely to agree, and that a strip's own hash is
 /// stable across frames.
+/// Hash one full strip row (`ty`) in row-major order so `rgb` streams sequentially through
+/// L1/L2 cache instead of striding across `strip_h` scanlines per strip.
+fn hash_band_row_major(
+    rgb: &[u8],
+    w_pad: usize,
+    strip_w: usize,
+    strip_h: usize,
+    tiles_x: usize,
+    ty: usize,
+    mirror: bool,
+    out: &mut [u64],
+) {
+    let row = w_pad * 3;
+    let span = strip_w * 3;
+    let base_y = ty * strip_h;
+    const STACK_TILES: usize = 64;
+    let init = |src_tx: usize| {
+        let seed_tx = if mirror { tiles_x - 1 - src_tx } else { src_tx };
+        StripHasher::new(
+            StripHasher::PRIME ^ (seed_tx as u64).rotate_left(17) ^ (ty as u64).rotate_left(43),
+        )
+    };
+    let mut stack = [StripHasher::new(0); STACK_TILES];
+    let mut heap = Vec::new();
+    let hashers: &mut [StripHasher] = if tiles_x <= STACK_TILES {
+        for (src_tx, h) in stack[..tiles_x].iter_mut().enumerate() {
+            *h = init(src_tx);
+        }
+        &mut stack[..tiles_x]
+    } else {
+        heap.extend((0..tiles_x).map(init));
+        &mut heap
+    };
+    for dy in 0..strip_h {
+        let row_bytes = &rgb[(base_y + dy) * row..(base_y + dy) * row + tiles_x * span];
+        if span == 192 {
+            for (h, chunk) in hashers.iter_mut().zip(row_bytes.chunks_exact(192)) {
+                h.line_192(chunk.try_into().unwrap());
+            }
+        } else {
+            for (h, chunk) in hashers.iter_mut().zip(row_bytes.chunks_exact(span)) {
+                h.line(chunk);
+            }
+        }
+    }
+    for (src_tx, h) in hashers.iter().enumerate() {
+        let dst_tx = if mirror { tiles_x - 1 - src_tx } else { src_tx };
+        out[dst_tx] = h.finish();
+    }
+}
+
 fn strip_hashes(
     rgb: &[u8],
     w_pad: usize,
     h_pad: usize,
     strip_w: usize,
     strip_h: usize,
+    mirror: bool,
 ) -> Vec<u64> {
     let tiles_x = w_pad / strip_w;
     let tiles_y = h_pad / strip_h;
     let mut hashes = vec![0u64; tiles_x * tiles_y];
-    par_for_each_mut(&mut hashes, crate::pool::STREAMING_THREADS, |i, out| {
-        *out = strip_hash(rgb, w_pad, strip_w, strip_h, i % tiles_x, i / tiles_x);
-    });
+    // Hardware CRC32 in row-major order hashes a 1080p surface in ~0.2 ms on one core;
+    // fan out across strip rows only on larger (e.g. 4K) surfaces.
+    let threads = hash_threads(hashes.len());
+    if threads == 1 {
+        for (ty, row_out) in hashes.chunks_exact_mut(tiles_x).enumerate() {
+            hash_band_row_major(rgb, w_pad, strip_w, strip_h, tiles_x, ty, mirror, row_out);
+        }
+    } else {
+        let mut bands: Vec<(usize, &mut [u64])> = hashes.chunks_exact_mut(tiles_x).enumerate().collect();
+        crate::pool::for_each_mut(&mut bands, threads, |_, (ty, row_out)| {
+            hash_band_row_major(rgb, w_pad, strip_w, strip_h, tiles_x, *ty, mirror, row_out);
+        });
+    }
     hashes
 }
 
 /// `previous` with only the strips meeting `rects` re-hashed.
+#[allow(clippy::too_many_arguments)]
 fn strip_hashes_within(
     rgb: &[u8],
     w_pad: usize,
@@ -336,10 +429,17 @@ fn strip_hashes_within(
     strip_h: usize,
     previous: &[u64],
     rects: &[(usize, usize, usize, usize)],
+    mirror: bool,
 ) -> Vec<u64> {
     let tiles_x = w_pad / strip_w;
     let tiles_y = h_pad / strip_h;
+    // Fast path: a single full-surface rect (scrolling, full-window SCK damage) hashes every
+    // strip row-major with zero selection bitmap overhead.
+    if rects.len() == 1 && rects[0].0 == 0 && rects[0].1 == 0 && rects[0].2 >= w_pad && rects[0].3 >= h_pad {
+        return strip_hashes(rgb, w_pad, h_pad, strip_w, strip_h, mirror);
+    }
     let mut selected = vec![false; tiles_x * tiles_y];
+    let mut count = 0usize;
     for &(x0, y0, x1, y1) in rects {
         let (x1, y1) = (x1.min(w_pad), y1.min(h_pad));
         if x0 >= x1 || y0 >= y1 {
@@ -347,28 +447,84 @@ fn strip_hashes_within(
         }
         for ty in y0 / strip_h..y1.div_ceil(strip_h) {
             for tx in x0 / strip_w..x1.div_ceil(strip_w) {
-                selected[ty * tiles_x + tx] = true;
+                let idx = ty * tiles_x + tx;
+                if !selected[idx] {
+                    selected[idx] = true;
+                    count += 1;
+                }
             }
         }
     }
-    let mut work: Vec<(usize, u64)> =
-        (0..selected.len()).filter(|&i| selected[i]).map(|i| (i, 0)).collect();
-    par_for_each_mut(&mut work, crate::pool::STREAMING_THREADS, |_, (i, out)| {
-        *out = strip_hash(rgb, w_pad, strip_w, strip_h, *i % tiles_x, *i / tiles_x);
-    });
     let mut hashes = previous.to_vec();
+    let threads = hash_threads(count);
+    if threads == 1 {
+        for (ty, (sel_row, out_row)) in selected
+            .chunks_exact(tiles_x)
+            .zip(hashes.chunks_exact_mut(tiles_x))
+            .enumerate()
+        {
+            let row_sel = sel_row.iter().filter(|&&s| s).count();
+            if row_sel == 0 {
+                continue;
+            }
+            if row_sel == tiles_x {
+                hash_band_row_major(rgb, w_pad, strip_w, strip_h, tiles_x, ty, mirror, out_row);
+            } else {
+                for (tx, &sel) in sel_row.iter().enumerate() {
+                    if sel {
+                        let src_tx = if mirror { tiles_x - 1 - tx } else { tx };
+                        out_row[tx] = strip_hash(rgb, w_pad, strip_w, strip_h, src_tx, ty, tx);
+                    }
+                }
+            }
+        }
+        return hashes;
+    }
+    let mut work: Vec<(usize, u64)> = Vec::with_capacity(count);
+    for (i, &sel) in selected.iter().enumerate() {
+        if sel {
+            work.push((i, 0));
+        }
+    }
+    par_for_each_mut(&mut work, threads, |_, (i, out)| {
+        let (tx, ty) = (*i % tiles_x, *i / tiles_x);
+        let src_tx = if mirror { tiles_x - 1 - tx } else { tx };
+        *out = strip_hash(rgb, w_pad, strip_w, strip_h, src_tx, ty, tx);
+    });
     for (i, hash) in work {
         hashes[i] = hash;
     }
     hashes
 }
 
-fn strip_hash(rgb: &[u8], w_pad: usize, strip_w: usize, strip_h: usize, tx: usize, ty: usize) -> u64 {
+#[inline]
+fn hash_threads(strips: usize) -> usize {
+    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+    const STRIPS_PER_THREAD: usize = 1024;
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+    const STRIPS_PER_THREAD: usize = 512;
+    (strips / STRIPS_PER_THREAD).clamp(1, crate::pool::STREAMING_THREADS)
+}
+
+#[inline]
+fn strip_hash(
+    rgb: &[u8],
+    w_pad: usize,
+    strip_w: usize,
+    strip_h: usize,
+    src_tx: usize,
+    ty: usize,
+    seed_tx: usize,
+) -> u64 {
     let row = w_pad * 3;
     let span = strip_w * 3;
-    let mut h = StripHasher::new(StripHasher::PRIME ^ (tx as u64).rotate_left(17) ^ (ty as u64).rotate_left(43));
+    let mut h = StripHasher::new(
+        StripHasher::PRIME ^ (seed_tx as u64).rotate_left(17) ^ (ty as u64).rotate_left(43),
+    );
+    let base_y = ty * strip_h;
+    let x_off = src_tx * span;
     for dy in 0..strip_h {
-        let start = (ty * strip_h + dy) * row + tx * span;
+        let start = (base_y + dy) * row + x_off;
         h.line(&rgb[start..start + span]);
     }
     h.finish()
@@ -376,14 +532,115 @@ fn strip_hash(rgb: &[u8], w_pad: usize, strip_w: usize, strip_h: usize, tx: usiz
 
 /// Change-detection hash of a strip, fed one pixel line at a time. Local LinkLite patch.
 ///
-/// Eight independent multiply-xor lanes take one 8-byte word each per 64-byte step and are
-/// folded together at the end, so their multiplies overlap instead of each waiting on the last
-/// (about 4x the single-chain rate on Apple Silicon; four lanes managed about 3x). A hash is only
-/// ever compared with another from this same hasher, seed and line split.
+/// On aarch64 with hardware CRC32 (Apple Silicon), four independent `__crc32cd` lanes process
+/// 32 bytes per step in parallel with zero inter-lane dependency, then fold into 64 bits.
+/// Elsewhere, eight independent multiply-xor lanes take 64 bytes per step. A hash is only ever
+/// compared with another from this same hasher, seed and line split.
+#[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+#[derive(Clone, Copy)]
+pub struct StripHasher {
+    lanes: [u32; 4],
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+impl StripHasher {
+    pub const PRIME: u64 = 0x9e37_79b1_85eb_ca87;
+
+    #[inline(always)]
+    pub fn new(seed: u64) -> Self {
+        let s1 = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let s2 = seed.wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        Self {
+            lanes: [seed as u32, (seed >> 32) as u32, s1 as u32, (s2 >> 32) as u32],
+        }
+    }
+
+    #[inline(always)]
+    pub fn line_192(&mut self, line: &[u8; 192]) {
+        use core::arch::aarch64::__crc32cd;
+        let (mut l0, mut l1, mut l2, mut l3) =
+            (self.lanes[0], self.lanes[1], self.lanes[2], self.lanes[3]);
+        let p = line.as_ptr();
+        // SAFETY: `crc` target feature is verified by `cfg`, and `line` is 192 = 6 * 32 bytes.
+        unsafe {
+            for step in 0..6 {
+                let q = p.add(step * 32);
+                l0 = __crc32cd(l0, q.cast::<u64>().read_unaligned());
+                l1 = __crc32cd(l1, q.add(8).cast::<u64>().read_unaligned());
+                l2 = __crc32cd(l2, q.add(16).cast::<u64>().read_unaligned());
+                l3 = __crc32cd(l3, q.add(24).cast::<u64>().read_unaligned());
+            }
+        }
+        self.lanes = [l0, l1, l2, l3];
+    }
+
+    #[inline(always)]
+    pub fn line(&mut self, line: &[u8]) {
+        use core::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
+        let (mut l0, mut l1, mut l2, mut l3) =
+            (self.lanes[0], self.lanes[1], self.lanes[2], self.lanes[3]);
+        let mut p = line.as_ptr();
+        let mut rem = line.len();
+        // SAFETY: `crc` target feature is verified by `cfg`, and every load is within `rem`.
+        unsafe {
+            while rem >= 32 {
+                l0 = __crc32cd(l0, p.cast::<u64>().read_unaligned());
+                l1 = __crc32cd(l1, p.add(8).cast::<u64>().read_unaligned());
+                l2 = __crc32cd(l2, p.add(16).cast::<u64>().read_unaligned());
+                l3 = __crc32cd(l3, p.add(24).cast::<u64>().read_unaligned());
+                p = p.add(32);
+                rem -= 32;
+            }
+            if rem >= 8 {
+                l0 = __crc32cd(l0, p.cast::<u64>().read_unaligned());
+                p = p.add(8);
+                rem -= 8;
+            }
+            if rem >= 8 {
+                l1 = __crc32cd(l1, p.cast::<u64>().read_unaligned());
+                p = p.add(8);
+                rem -= 8;
+            }
+            if rem >= 8 {
+                l2 = __crc32cd(l2, p.cast::<u64>().read_unaligned());
+                p = p.add(8);
+                rem -= 8;
+            }
+            if rem >= 4 {
+                l3 = __crc32cw(l3, p.cast::<u32>().read_unaligned());
+                p = p.add(4);
+                rem -= 4;
+            }
+            if rem >= 2 {
+                l3 = __crc32ch(l3, p.cast::<u16>().read_unaligned());
+                p = p.add(2);
+                rem -= 2;
+            }
+            if rem >= 1 {
+                l3 = __crc32cb(l3, *p);
+            }
+        }
+        self.lanes = [l0, l1, l2, l3];
+    }
+
+    #[inline(always)]
+    pub fn finish(&self) -> u64 {
+        let lo = u64::from(self.lanes[0]) | (u64::from(self.lanes[1]) << 32);
+        let hi = u64::from(self.lanes[2]) | (u64::from(self.lanes[3]) << 32);
+        let mut h = (lo ^ hi.rotate_left(17)).wrapping_mul(Self::PRIME);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^ (h >> 33)
+    }
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+#[derive(Clone, Copy)]
 pub struct StripHasher {
     lanes: [u64; 8],
 }
 
+#[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
 impl StripHasher {
     pub const PRIME: u64 = 0x9e37_79b1_85eb_ca87;
 
@@ -394,6 +651,11 @@ impl StripHasher {
 
     fn mix(h: u64, word: u64) -> u64 {
         (h ^ word).wrapping_mul(Self::PRIME).rotate_left(31)
+    }
+
+    #[inline(always)]
+    pub fn line_192(&mut self, line: &[u8; 192]) {
+        self.line(line);
     }
 
     pub fn line(&mut self, line: &[u8]) {
@@ -797,5 +1059,78 @@ mod tests {
         // Two vertically adjacent bands owing the same span become one rectangle.
         let debt = vec![1, 1, 0, 1, 1, 0];
         assert_eq!(owed_rects(&debt, 3, 2, 64, 16), Some(vec![(0, 0, 128, 32)]));
+    }
+
+    #[test]
+    fn row_major_band_hash_matches_per_strip_hash() {
+        for (tiles_x, mirror) in [(4usize, false), (4, true), (30, true), (70, false), (70, true)] {
+            let (sw, sh) = (64, 16);
+            let w_pad = tiles_x * sw;
+            let rgb: Vec<u8> = (0..w_pad * sh * 3).map(|i| ((i * 29 + 13) & 255) as u8).collect();
+            let mut got = vec![0u64; tiles_x];
+            hash_band_row_major(&rgb, w_pad, sw, sh, tiles_x, 0, mirror, &mut got);
+            for tx in 0..tiles_x {
+                let src_tx = if mirror { tiles_x - 1 - tx } else { tx };
+                let want = strip_hash(&rgb, w_pad, sw, sh, src_tx, 0, tx);
+                assert_eq!(got[tx], want, "tiles_x={tiles_x} mirror={mirror} tx={tx}");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_mirrored_firefly_plan_and_items_match_explicit_mirror() {
+        let dock = crate::kvino::DockProfile::named("firefly").unwrap();
+        let (w, h) = (64 * 5, 16 * 3);
+        let mirror_rgb = |src: &[u8]| -> Vec<u8> {
+            src.chunks_exact(w * 3)
+                .flat_map(|row| row.chunks_exact(3).rev().flatten().copied())
+                .collect()
+        };
+        let mut inline = HeadScanout::new(dock);
+        let mut explicit = HeadScanout::new(dock);
+        let mut rgb = vec![12u8; w * h * 3];
+
+        for pass in 0..4 {
+            let dirty: Option<Vec<(usize, usize, usize, usize)>> = match pass {
+                0 => None,
+                1 => {
+                    // Paint one strip on the left edge (lands on the right when mirrored).
+                    for y in 16..32 {
+                        for x in 0..64 {
+                            let p = (y * w + x) * 3;
+                            rgb[p..p + 3].copy_from_slice(&[(x * 3) as u8, (y * 5) as u8, 200]);
+                        }
+                    }
+                    Some(vec![(0, 16, 64, 32)])
+                }
+                2 => {
+                    // Full-screen change.
+                    for (i, b) in rgb.iter_mut().enumerate() {
+                        *b = ((i * 17 + pass * 31) & 255) as u8;
+                    }
+                    Some(vec![(0, 0, w, h)])
+                }
+                _ => Some(vec![]),
+            };
+            let m_dirty: Option<Vec<_>> = dirty.as_ref().map(|rects| {
+                rects
+                    .iter()
+                    .map(|&(x0, y0, x1, y1)| (w - x1.min(w), y0, w - x0.min(w), y1))
+                    .collect()
+            });
+            let mirrored = mirror_rgb(&rgb);
+            let p_in = inline.plan_dirty_mirrored(w, h, &rgb, m_dirty.as_deref(), true);
+            let p_ex = explicit.plan_dirty(w, h, &mirrored, m_dirty.as_deref());
+            assert_eq!(p_in, p_ex, "pass {pass}");
+            for motion in [false, true] {
+                let (total, indexed) = inline.firefly_indexed_items(&p_in, &rgb, motion, true).unwrap();
+                assert_eq!(total, 15);
+                let got: Vec<Vec<u8>> = indexed.into_iter().map(|(_, it)| it).collect();
+                let want = explicit.firefly_items(&p_ex, &mirrored, motion).unwrap();
+                assert_eq!(got, want, "pass {pass} motion {motion}");
+            }
+            inline.presented(&p_in);
+            explicit.presented(&p_ex);
+        }
     }
 }

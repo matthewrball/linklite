@@ -176,9 +176,11 @@ pub struct ControlSession {
     video_seal_seq: [u32; MAX_CONNECTORS],
     /// Frames kicked since the Firefly stream opened.
     firefly_frames: u32,
-    /// The latest encoded strip at every position, so each Firefly kick carries a whole frame as
-    /// DLM's always do.
-    firefly_strips: std::collections::BTreeMap<(u16, u16), Vec<u8>>,
+    /// The latest encoded strip at every dense grid slot, so each Firefly kick carries a whole
+    /// frame in row-major order without per-strip BTree lookups.
+    firefly_strips: Vec<Vec<u8>>,
+    /// Reused 64 KiB USB transfer buffers for Firefly frames, avoiding per-frame large allocs.
+    firefly_transfers: Vec<Vec<u8>>,
     /// When the last Firefly frame was kicked, for pacing.
     firefly_last_kick: Option<Instant>,
     /// Where each strip lives in device memory.
@@ -258,7 +260,8 @@ impl ControlSession {
             mode_active: [false; MAX_CONNECTORS],
             video_seal_seq: [0; MAX_CONNECTORS],
             firefly_frames: 0,
-            firefly_strips: std::collections::BTreeMap::new(),
+            firefly_strips: Vec::new(),
+            firefly_transfers: Vec::new(),
             firefly_last_kick: None,
             firefly_memory: crate::firefly::Memory::new(),
             firefly_refresh_owed: false,
@@ -719,9 +722,24 @@ impl ControlSession {
         }
         // A prompter is read through its beam-splitter glass, which mirrors left and right, so a
         // Firefly gets the surface pre-mirrored (`LINKLITE_FIREFLY_MIRROR=0` to show it as is).
+        // On native Firefly, mirroring is performed inline during strip hashing and NEON pixel
+        // reads so we avoid copying a 6.2 MiB mirror surface on every frame.
         let started = Instant::now();
+        let inline_mirror = self.firefly_native() && self.firefly_mirror && width > 0 && height > 0;
         let mirrored_dirty: Vec<(usize, usize, usize, usize)>;
-        let (rgb, dirty) = if self.firefly_mirror && width > 0 && height > 0 {
+        let (rgb, dirty) = if inline_mirror {
+            if width.checked_mul(height).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) {
+                return Err(format!("{} bytes is not a {width}x{height} RGB surface", rgb.len()));
+            }
+            mirrored_dirty = dirty
+                .unwrap_or(&[])
+                .iter()
+                .map(|&(x0, y0, x1, y1)| {
+                    (width - x1.min(width), y0, width - x0.min(width), y1)
+                })
+                .collect();
+            (rgb, dirty.map(|_| mirrored_dirty.as_slice()))
+        } else if self.firefly_mirror && width > 0 && height > 0 {
             self.mirror_buffer.update(rgb, width, height, dirty)?;
             mirrored_dirty = dirty
                 .unwrap_or(&[])
@@ -735,7 +753,7 @@ impl ControlSession {
             (rgb, dirty)
         };
         self.last_present = PresentTiming::default();
-        let plan = self.scanout[head_index].plan_dirty(width, height, rgb, dirty);
+        let plan = self.scanout[head_index].plan_dirty_mirrored(width, height, rgb, dirty, inline_mirror);
         let planned = Instant::now();
         self.last_present.plan = planned - started;
         if self.firefly_native() {
@@ -749,11 +767,12 @@ impl ControlSession {
             {
                 self.firefly_motion = true;
             }
-            let items = self.scanout[head_index].firefly_items(&plan, rgb, self.firefly_motion)
+            let (total_strips, items) = self.scanout[head_index]
+                .firefly_indexed_items(&plan, rgb, self.firefly_motion, inline_mirror)
                 .map_err(build_error("Firefly strip"))?;
             self.last_present.encode = planned.elapsed();
             let sent = if plan != crate::scanout::Plan::Idle || self.firefly_memory.has_pending() {
-                self.firefly_present(head, items)?
+                self.firefly_present(head, total_strips, items)?
             } else { 0 };
             self.scanout[head_index].presented(&plan);
             let polling = Instant::now();
@@ -1056,16 +1075,15 @@ impl ControlSession {
     /// Seal `body` as a type-4 record on the video stream sub, advancing the stream's block
     /// counter by the body's blocks.
     fn firefly_seal(
-        &mut self,
+        seal_seq: &mut u32,
         head: u8,
         key: &[u8; 16],
         nonce: &[u8; 8],
         aux: u16,
         body: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let head_index = usize::from(head);
-        let seq = self.video_seal_seq[head_index];
-        self.video_seal_seq[head_index] = seq.wrapping_add(body.len().div_ceil(16) as u32);
+        let seq = *seal_seq;
+        *seal_seq = seq.wrapping_add(body.len().div_ceil(16) as u32);
         let size = (16 + body.len() + 16 - 4) as u16;
         let mut hdr = [0u8; 16];
         hdr[2..4].copy_from_slice(&size.to_le_bytes());
@@ -1082,10 +1100,10 @@ impl ControlSession {
         let mut random = [0u8; 10];
         kvino::rng::fill(&mut random);
         let opener = crate::firefly::opener_body(&random);
-        let opener = self.firefly_seal(head, key, nonce, 0x0a, &opener)?;
+        let opener = Self::firefly_seal(&mut self.video_seal_seq[usize::from(head)], head, key, nonce, 0x0a, &opener)?;
         let (config, config_items) = crate::firefly::config();
         let (config, config_aux) = crate::firefly::pad16(config);
-        let config = self.firefly_seal(head, key, nonce, config_aux, &config)?;
+        let config = Self::firefly_seal(&mut self.video_seal_seq[usize::from(head)], head, key, nonce, config_aux, &config)?;
         for record in [
             opener,
             config,
@@ -1105,18 +1123,26 @@ impl ControlSession {
 
     /// Draw one encoded frame on a Firefly: upload the strips that changed into free device
     /// memory and kick a list of every strip on the panel ([`crate::firefly::Memory`]).
-    fn firefly_present(&mut self, head: u8, items: Vec<Vec<u8>>) -> Result<usize, String> {
+    fn firefly_present(
+        &mut self,
+        head: u8,
+        total_strips: usize,
+        items: Vec<(usize, Vec<u8>)>,
+    ) -> Result<usize, String> {
         let packing = Instant::now();
         let (key, nonce) = self
             .video_key(usize::from(head))
             .ok_or_else(|| format!("invalid Vino head {head}"))?;
+        if self.firefly_strips.len() != total_strips {
+            self.firefly_strips.clear();
+            self.firefly_strips.resize_with(total_strips, Vec::new);
+            self.firefly_memory = crate::firefly::Memory::new();
+        }
         let mut fresh = Vec::with_capacity(items.len());
-        for item in items {
-            if let Some(at) = crate::firefly::strip_position(&item) {
-                if self.firefly_strips.get(&at) != Some(&item) {
-                    fresh.push(at);
-                    self.firefly_strips.insert(at, item);
-                }
+        for (slot, item) in items {
+            if slot < self.firefly_strips.len() && self.firefly_strips[slot] != item {
+                fresh.push(slot);
+                self.firefly_strips[slot] = item;
             }
         }
         // A repaint that carries nothing new would only re-kick the same picture; DLM never does
@@ -1129,28 +1155,25 @@ impl ControlSession {
             return Ok(0);
         }
         self.firefly_refresh_owed = !refresh;
-        let frame = self.firefly_memory.frame(&fresh, &self.firefly_strips);
-        let header = if frame.header.is_empty() {
-            Vec::new()
-        } else {
-            self.firefly_seal(head, &key, &nonce, frame.header_aux, &frame.header)?
-        };
         const TRANSFER_SIZE: usize = 65_536;
-        let mut transfers: Vec<Vec<u8>> = Vec::new();
-        let mut chunk: Vec<u8> = Vec::with_capacity(TRANSFER_SIZE);
-        for record in std::iter::once(&header)
-            .filter(|h| !h.is_empty())
-            .chain(frame.records.iter())
-        {
-            if !chunk.is_empty() && chunk.len() + record.len() > TRANSFER_SIZE {
-                transfers.push(std::mem::take(&mut chunk));
+        let head_index = usize::from(head);
+        let seal_seq = &mut self.video_seal_seq[head_index];
+        let mut transfers = std::mem::take(&mut self.firefly_transfers);
+        let count_res = self.firefly_memory.frame_grid_transfers_into(
+            &fresh,
+            &self.firefly_strips,
+            TRANSFER_SIZE,
+            &mut transfers,
+            |aux, body| Self::firefly_seal(seal_seq, head, &key, &nonce, aux, body),
+        );
+        let count = match count_res {
+            Ok(n) => n,
+            Err(e) => {
+                self.firefly_transfers = transfers;
+                return Err(e);
             }
-            chunk.extend_from_slice(record);
-        }
-        if !chunk.is_empty() {
-            transfers.push(chunk);
-        }
-        let sent = transfers.iter().map(Vec::len).sum();
+        };
+        let sent = transfers[..count].iter().map(Vec::len).sum();
         self.last_present.pack = packing.elapsed();
         // Space starts of transfers. Charging USB time again lowers the effective rate.
         if let Some(last) = self.firefly_last_kick {
@@ -1160,7 +1183,9 @@ impl ControlSession {
             }
         }
         let sending = Instant::now();
-        self.submit_video(head, &transfers)?;
+        let res = self.submit_video(head, &transfers[..count]);
+        self.firefly_transfers = transfers;
+        res?;
         self.last_present.usb = sending.elapsed();
         self.firefly_last_kick = Some(sending);
         if self.firefly_frames == 0 {

@@ -89,6 +89,18 @@ impl<T> KVec<T> {
         self.0
     }
 
+    /// Wrap an existing `Vec` (userspace shim helper).
+    pub fn from_vec(v: Vec<T>) -> Self {
+        KVec(v)
+    }
+
+    /// Reserve capacity for at least `additional` more elements.
+    #[inline]
+    pub fn reserve(&mut self, additional: usize, _flags: Flags) -> Result {
+        self.0.reserve(additional);
+        Ok(())
+    }
+
     /// `kv.clear()` — matches the kernel signature (`hdcp.rs`'s MGF1 loop reuses
     /// one scratch block per round).
     pub fn clear(&mut self) {

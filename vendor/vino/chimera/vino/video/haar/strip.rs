@@ -233,7 +233,36 @@ pub(crate) fn round_even(n: usize) -> usize {
 }
 /// Starting capacity of the buffer a strip is coded into: enough for all but busy strips, so
 /// the buffer rarely grows mid-strip.
-const STRIP_SCRATCH: usize = 1024;
+const STRIP_SCRATCH: usize = 2048;
+
+std::thread_local! {
+    /// Per-worker reusable scratch buffer for [`StripCoder`], avoiding a malloc/free on every strip.
+    static SCRATCH_BUF: core::cell::RefCell<Vec<u8>> = core::cell::RefCell::new(Vec::with_capacity(STRIP_SCRATCH));
+}
+
+fn take_scratch() -> KVec<u8> {
+    let mut v = SCRATCH_BUF.with(|cell| cell.try_borrow_mut().map(|mut b| core::mem::take(&mut *b)).unwrap_or_default());
+    v.clear();
+    if v.capacity() < STRIP_SCRATCH {
+        v.reserve(STRIP_SCRATCH);
+    }
+    KVec::from_vec(v)
+}
+
+fn return_scratch(buf: KVec<u8>) {
+    let mut v = buf.into_vec();
+    // Avoid retaining huge outliers forever, while keeping the common scratch warm.
+    if v.capacity() <= 16_384 {
+        v.clear();
+        let _ = SCRATCH_BUF.with(|cell| {
+            if let Ok(mut b) = cell.try_borrow_mut() {
+                if b.capacity() < v.capacity() {
+                    *b = v;
+                }
+            }
+        });
+    }
+}
 /// One quantized colour block: the three planes' 64 coefficients and exact last-significant
 /// AC positions. Built by [`colour_block`] from a block's per-plane samples.
 #[derive(Clone)]
@@ -419,7 +448,7 @@ struct StripCoder {
 }
 impl StripCoder {
     fn new(geometry: Geometry) -> Result<Self> {
-        let scratch = KVec::with_capacity(STRIP_SCRATCH, GFP_KERNEL)?;
+        let scratch = take_scratch();
         Ok(Self {
             geometry,
             bits: Bits::over(scratch, geometry.coding()).with_ac(geometry.ac_coding),
@@ -454,47 +483,87 @@ impl StripCoder {
         Ok(())
     }
 
-    /// Code main after the rows in the scratch, then lay out the exactly sized strip body.
-    fn finish(mut self, x: u16, y: u16) -> Result<KVec<u8>> {
+    /// Code the next 8-bit block from `i16` planes (NEON fast path).
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[inline(always)]
+    fn push_i16(
+        &mut self,
+        qcr: &[i16; COEFFS],
+        qcb: &[i16; COEFFS],
+        qy: &[i16; COEFFS],
+        lcr: usize,
+        lcb: usize,
+        ly: usize,
+        dcs: (i32, i32, i32),
+    ) -> Result {
+        if self.n == STRIP_ROW_BLOCKS {
+            self.row0_len = self.bits.align_even()?;
+        }
+        if (lcr | lcb | ly) != 0 {
+            self.bits.colour_block_ac_i16(qcr, qcb, qy, lcr, lcb, ly)?;
+        }
+        self.lasts[self.n] = (lcr, lcb, ly);
+        self.dcs[self.n] = dcs;
+        self.n += 1;
+        Ok(())
+    }
+
+    /// Code main after the rows in the scratch, then lay out the strip body (or directly a
+    /// length-prefixed, 4-byte-padded Firefly item when `firefly_max_body` is `Some(limit)`).
+    fn finish_with(mut self, x: u16, y: u16, firefly_max_body: Option<usize>) -> Result<KVec<u8>> {
         if self.n != STRIP_BLOCKS {
+            return_scratch(self.bits.into_buf());
             return Err(kernel::error::code::EINVAL);
         }
         let rows_len = self.bits.align_even()?;
-        for &(lcr, lcb, ly) in &self.lasts {
-            self.bits.colour_sync_unit(lcr, lcb, ly)?;
-        }
-        let dc_cmax = self.geometry.depth().dc_cmax();
-        let (mut pcr, mut pcb, mut py) = (0i32, 0i32, 0i32);
-        for &(cr, cb, yv) in &self.dcs {
-            self.bits.esc(cr - pcr, dc_cmax)?;
-            self.bits.esc(cb - pcb, dc_cmax)?;
-            self.bits.esc(yv - py, dc_cmax)?;
-            (pcr, pcb, py) = (cr, cb, yv);
-        }
-        let scratch = self.bits.finish()?;
-        let (rows, main) = scratch.split_at(rows_len);
+        self.bits
+            .write_strip_main(&self.lasts, &self.dcs, self.geometry.depth())?;
+        let scratch_slice = self.bits.finish_in_place()?;
+        let (rows, main) = scratch_slice.split_at(rows_len);
         let w18 = 16 + round_even(main.len()) + 2;
         let w1c = w18 + self.row0_len;
         // The 2-byte tail overlaps the end of the row1 region (len = w1c + round_even(row1)).
-        let len = w18 + rows_len;
+        let body_len = w18 + rows_len;
+
+        if let Some(max_body) = firefly_max_body {
+            if body_len > max_body {
+                return_scratch(self.bits.into_buf());
+                return Err(kernel::error::code::EOVERFLOW);
+            }
+        }
+
+        let (prefix, total_len) = match firefly_max_body {
+            Some(_) => (2usize, (body_len + 2).next_multiple_of(4)),
+            None => (0usize, body_len),
+        };
 
         // Bodies are cached by the scanout for every strip on screen, so allocate exactly.
-        let mut out = KVec::with_capacity(len, GFP_KERNEL)?;
-        out.resize(16, 0, GFP_KERNEL)?;
-        out[0] = 0x01;
-        out[1] = 0x28;
-        out[2..4].copy_from_slice(&x.to_le_bytes());
+        let mut out = KVec::with_capacity(total_len, GFP_KERNEL)?;
+        out.resize(prefix + 16, 0, GFP_KERNEL)?;
+        if prefix == 2 {
+            out[0..2].copy_from_slice(&((total_len - 2) as u16).to_le_bytes());
+        }
+        let h = &mut out[prefix..prefix + 16];
+        h[0] = 0x01;
+        h[1] = 0x28;
+        h[2..4].copy_from_slice(&x.to_le_bytes());
         // Strip y is the band's top edge.
-        out[4..6].copy_from_slice(&y.to_le_bytes());
-        out[10..12].copy_from_slice(&(w18 as u16).to_le_bytes());
-        out[12..14].copy_from_slice(&(w1c as u16).to_le_bytes());
+        h[4..6].copy_from_slice(&y.to_le_bytes());
+        h[10..12].copy_from_slice(&(w18 as u16).to_le_bytes());
+        h[12..14].copy_from_slice(&(w1c as u16).to_le_bytes());
         out.extend_from_slice(main, GFP_KERNEL)?;
-        out.resize(w18, 0, GFP_KERNEL)?;
+        out.resize(prefix + w18, 0, GFP_KERNEL)?;
         out.extend_from_slice(rows, GFP_KERNEL)?;
-        // No forward-hint tail: on the EP08 wire the strip's last 2 bytes are the natural row1
-        // bit-packing. The record framing carries the length as `strip_id == len`, so the
-        // in-strip echo the sink hook showed is not transmitted on the wire. See `frame_records`.
+        if out.len() < total_len {
+            out.resize(total_len, 0, GFP_KERNEL)?;
+        }
+        return_scratch(self.bits.into_buf());
         Ok(out)
+    }
+
+    /// Code main after the rows in the scratch, then lay out the exactly sized strip body.
+    fn finish(self, x: u16, y: u16) -> Result<KVec<u8>> {
+        self.finish_with(x, y, None)
     }
 }
 /// Encode one 64x16 COLOUR strip at pixel `(x, y)` from its 16 quantized colour blocks
@@ -607,6 +676,273 @@ pub(crate) fn colour_strip_at(
     let mut coder = StripCoder::new(geometry)?;
     for_each_strip_block(geometry, sx, sy, px, |b| coder.push(b))?;
     coder.finish(sx as u16, sy as u16)
+}
+
+/// Fused 8-bit NEON strip encoder for packed RGB888 surfaces.
+///
+/// Because 8-bit channels (`0..=255`) produce colour samples `64 * s` with `s` in `-255..=255`,
+/// all three levels of the 2D Haar transform cancel the `* 64` / `>> 6` factor and fit inside
+/// `i16` (`|64 * 255| = 16320 <= 32767`). Each 8x8 plane stays in 8 `int16x8_t` registers
+/// across constant detection, 2D Haar, quantization, optional motion trimming, and
+/// `last_significant`, producing bytes identical to the portable `i32` path.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn colour_strip_rgb8_neon(
+    geometry: Geometry,
+    width: usize,
+    rgb: &[u8],
+    sx: usize,
+    sy: usize,
+    mirror: bool,
+    trim: Option<(i16, i16)>,
+    firefly_max_body: Option<usize>,
+) -> Result<KVec<u8>> {
+    use core::arch::aarch64::*;
+
+    debug_assert!(geometry.depth() == Depth::Eight);
+    let strip_w = geometry.strip_w();
+    let strip_h = geometry.strip_h();
+    // Validate before computing offsets or doing pointer arithmetic, even in release builds.
+    if sx.saturating_add(strip_w) > width
+        || sy.saturating_add(strip_h).saturating_mul(width).saturating_mul(3) > rgb.len()
+    {
+        return Err(kernel::error::code::EINVAL);
+    }
+
+    #[inline(always)]
+    unsafe fn haar_quant_plane_neon(
+        rows: [int16x8_t; 8],
+        chroma: bool,
+        trim_thresh: i16,
+        q_out: &mut [i16; COEFFS],
+    ) -> (i32, usize) {
+        let first_val = vgetq_lane_s16::<0>(rows[0]);
+        let first = vdupq_n_s16(first_val);
+        let d01 = vorrq_s16(veorq_s16(rows[0], first), veorq_s16(rows[1], first));
+        let d23 = vorrq_s16(veorq_s16(rows[2], first), veorq_s16(rows[3], first));
+        let d45 = vorrq_s16(veorq_s16(rows[4], first), veorq_s16(rows[5], first));
+        let d67 = vorrq_s16(veorq_s16(rows[6], first), veorq_s16(rows[7], first));
+        let diff = vorrq_s16(vorrq_s16(d01, d23), vorrq_s16(d45, d67));
+        if vmaxvq_u16(vreinterpretq_u16_s16(diff)) == 0 {
+            let dc = if chroma {
+                i32::from(first_val)
+            } else {
+                i32::from(first_val) * 4
+            };
+            return (dc, 0);
+        }
+
+        // Level 1: column pass on pairs (0,1), (2,3), (4,5), (6,7), then row pass.
+        let s0 = vaddq_s16(rows[0], rows[1]);
+        let d0 = vsubq_s16(rows[0], rows[1]);
+        let s1 = vaddq_s16(rows[2], rows[3]);
+        let d1 = vsubq_s16(rows[2], rows[3]);
+        let s2 = vaddq_s16(rows[4], rows[5]);
+        let d2 = vsubq_s16(rows[4], rows[5]);
+        let s3 = vaddq_s16(rows[6], rows[7]);
+        let d3 = vsubq_s16(rows[6], rows[7]);
+
+        let se02 = vuzp1q_s16(s0, s2);
+        let so02 = vuzp2q_s16(s0, s2);
+        let se13 = vuzp1q_s16(s1, s3);
+        let so13 = vuzp2q_s16(s1, s3);
+        let ll1_02 = vaddq_s16(se02, so02);
+        let hl1_02 = vsubq_s16(se02, so02);
+        let ll1_13 = vaddq_s16(se13, so13);
+        let hl1_13 = vsubq_s16(se13, so13);
+
+        let de02 = vuzp1q_s16(d0, d2);
+        let do02 = vuzp2q_s16(d0, d2);
+        let de13 = vuzp1q_s16(d1, d3);
+        let do13 = vuzp2q_s16(d1, d3);
+        let lh1_02 = vaddq_s16(de02, do02);
+        let hh1_02 = vsubq_s16(de02, do02);
+        let lh1_13 = vaddq_s16(de13, do13);
+        let hh1_13 = vsubq_s16(de13, do13);
+
+        let morton = |b02: int16x8_t, b13: int16x8_t| -> (int16x8_t, int16x8_t) {
+            let ev = vuzp1q_s16(b02, b13);
+            let od = vuzp2q_s16(b02, b13);
+            (
+                vcombine_s16(vget_low_s16(ev), vget_low_s16(od)),
+                vcombine_s16(vget_high_s16(ev), vget_high_s16(od)),
+            )
+        };
+        let (t2, t3) = morton(hl1_02, hl1_13);
+        let (t4, t5) = morton(lh1_02, lh1_13);
+        let (t6, t7) = morton(hh1_02, hh1_13);
+
+        // Level 2 on ll1_02 (rows 0, 2) and ll1_13 (rows 1, 3).
+        let v02 = vaddq_s16(ll1_02, ll1_13);
+        let d02 = vsubq_s16(ll1_02, ll1_13);
+        let ve = vuzp1q_s16(v02, d02);
+        let vo = vuzp2q_s16(v02, d02);
+        let sum2 = vaddq_s16(ve, vo); // low: ll2, high: lh2 (8..12)
+        let dif2 = vsubq_s16(ve, vo); // low: hl2 (4..8), high: hh2 (12..16)
+
+        // Level 3 on ll2.
+        let p0 = i32::from(vgetq_lane_s16::<0>(sum2));
+        let p1 = i32::from(vgetq_lane_s16::<1>(sum2));
+        let p2 = i32::from(vgetq_lane_s16::<2>(sum2));
+        let p3 = i32::from(vgetq_lane_s16::<3>(sum2));
+        let (l0, l1, h0, h1) = (p0 + p1, p2 + p3, p0 - p1, p2 - p3);
+        let (c0, c1, c2, c3) = (l0 + l1, h0 + h1, l0 - l1, h0 - h1);
+
+        let dc = if chroma { (c0 + 32) >> 6 } else { (c0 + 8) >> 4 };
+        let q1_s = ((c1 + 8) >> 4) as i16;
+        let q2_s = ((c2 + 8) >> 4) as i16;
+        let q3_s = ((c3 + 16) >> 5) as i16;
+
+        let hl2 = vget_low_s16(dif2);
+        let lh2 = vget_high_s16(sum2);
+        let hh2 = vget_high_s16(dif2);
+
+        let (mut qhl2, mut q1, mut q2, mut q3, mut q4, mut q5, mut q6, mut q7) = if chroma {
+            let b8 = vdup_n_s16(8);
+            let b16 = vdup_n_s16(16);
+            let b16q = vdupq_n_s16(16);
+            let b32q = vdupq_n_s16(32);
+            (
+                vshr_n_s16::<4>(vadd_s16(hl2, b8)),
+                vcombine_s16(
+                    vshr_n_s16::<4>(vadd_s16(lh2, b8)),
+                    vshr_n_s16::<5>(vadd_s16(hh2, b16)),
+                ),
+                vshrq_n_s16::<5>(vaddq_s16(t2, b16q)),
+                vshrq_n_s16::<5>(vaddq_s16(t3, b16q)),
+                vshrq_n_s16::<5>(vaddq_s16(t4, b16q)),
+                vshrq_n_s16::<5>(vaddq_s16(t5, b16q)),
+                vshrq_n_s16::<6>(vaddq_s16(t6, b32q)),
+                vshrq_n_s16::<6>(vaddq_s16(t7, b32q)),
+            )
+        } else {
+            let b2 = vdup_n_s16(2);
+            let b4 = vdup_n_s16(4);
+            let b2q = vdupq_n_s16(2);
+            let trunc1 = |v: int16x8_t| vshrq_n_s16::<1>(vsubq_s16(v, vshrq_n_s16::<15>(v)));
+            (
+                vshr_n_s16::<2>(vadd_s16(hl2, b2)),
+                vcombine_s16(
+                    vshr_n_s16::<2>(vadd_s16(lh2, b2)),
+                    vshr_n_s16::<3>(vadd_s16(hh2, b4)),
+                ),
+                trunc1(t2),
+                trunc1(t3),
+                trunc1(t4),
+                trunc1(t5),
+                vshrq_n_s16::<2>(vaddq_s16(t6, b2q)),
+                vshrq_n_s16::<2>(vaddq_s16(t7, b2q)),
+            )
+        };
+
+        if trim_thresh > 0 {
+            let th4 = vdup_n_s16(trim_thresh);
+            let th8 = vdupq_n_s16(trim_thresh);
+            qhl2 = vand_s16(qhl2, vreinterpret_s16_u16(vcgt_s16(vabs_s16(qhl2), th4)));
+            let trim8 = |v: int16x8_t| vandq_s16(v, vreinterpretq_s16_u16(vcgtq_s16(vabsq_s16(v), th8)));
+            q1 = trim8(q1);
+            q2 = trim8(q2);
+            q3 = trim8(q3);
+            q4 = trim8(q4);
+            q5 = trim8(q5);
+            q6 = trim8(q6);
+            q7 = trim8(q7);
+        }
+
+        let lo0_arr = [0i16, q1_s, q2_s, q3_s];
+        let q0 = vcombine_s16(vld1_s16(lo0_arr.as_ptr()), qhl2);
+
+        // Compute last significant AC index across q0..q7 in registers (lane 0 masked to 0).
+        const IDX: [[u16; 8]; 8] = [
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            [8, 9, 10, 11, 12, 13, 14, 15],
+            [16, 17, 18, 19, 20, 21, 22, 23],
+            [24, 25, 26, 27, 28, 29, 30, 31],
+            [32, 33, 34, 35, 36, 37, 38, 39],
+            [40, 41, 42, 43, 44, 45, 46, 47],
+            [48, 49, 50, 51, 52, 53, 54, 55],
+            [56, 57, 58, 59, 60, 61, 62, 63],
+        ];
+        let pos = |v: int16x8_t, k: usize| {
+            vandq_u16(vtstq_s16(v, v), vld1q_u16(IDX[k].as_ptr()))
+        };
+        let m01 = vmaxq_u16(pos(q0, 0), pos(q1, 1));
+        let m23 = vmaxq_u16(pos(q2, 2), pos(q3, 3));
+        let m45 = vmaxq_u16(pos(q4, 4), pos(q5, 5));
+        let m67 = vmaxq_u16(pos(q6, 6), pos(q7, 7));
+        let last = usize::from(vmaxvq_u16(vmaxq_u16(vmaxq_u16(m01, m23), vmaxq_u16(m45, m67))));
+
+        if last != 0 {
+            let dst = q_out.as_mut_ptr();
+            vst1q_s16(dst, q0);
+            vst1q_s16(dst.add(8), q1);
+            vst1q_s16(dst.add(16), q2);
+            vst1q_s16(dst.add(24), q3);
+            vst1q_s16(dst.add(32), q4);
+            vst1q_s16(dst.add(40), q5);
+            vst1q_s16(dst.add(48), q6);
+            vst1q_s16(dst.add(56), q7);
+        }
+        (dc, last)
+    }
+
+    let (trim_y, trim_c) = trim.unwrap_or((0, 0));
+    let mut coder = StripCoder::new(geometry)?;
+    let across_shift = geometry.strip_w_shift() - DIM_SHIFT;
+    let across_mask = (1usize << across_shift) - 1;
+    let row_stride = width * 3;
+    let rgb_ptr = rgb.as_ptr();
+    let (mut qcr, mut qcb, mut qy) = ([0i16; COEFFS], [0i16; COEFFS], [0i16; COEFFS]);
+
+    for k in 0..STRIP_BLOCKS {
+        let (bx, by) = (k & across_mask, k >> across_shift);
+        let x = sx + bx * DIM;
+        let src_x = if mirror { width - x - DIM } else { x };
+        let base_y = sy + by * DIM;
+
+        // SAFETY: NEON is enabled by `cfg`, and the assertion above proves every
+        // `(base_y + row, src_x..src_x + 8)` lies within `rgb`.
+        let ((dcr, lcr), (dcb, lcb), (dy, ly)) = unsafe {
+            let zero = vdupq_n_s16(0);
+            let (mut cr_rows, mut cb_rows, mut y_rows) = ([zero; 8], [zero; 8], [zero; 8]);
+            let mut chroma_any = zero;
+            let first_row = rgb_ptr.add(base_y * row_stride + src_x * 3);
+            for row in 0..DIM {
+                let mut lanes = vld3_u8(first_row.add(row * row_stride));
+                if mirror {
+                    lanes.0 = vrev64_u8(lanes.0);
+                    lanes.1 = vrev64_u8(lanes.1);
+                    lanes.2 = vrev64_u8(lanes.2);
+                }
+                let r = vreinterpretq_s16_u16(vmovl_u8(lanes.0));
+                let g = vreinterpretq_s16_u16(vmovl_u8(lanes.1));
+                let b = vreinterpretq_s16_u16(vmovl_u8(lanes.2));
+                let cb = vsubq_s16(r, g);
+                let cr = vsubq_s16(b, g);
+                let yv = vaddq_s16(g, vshrq_n_s16::<2>(vaddq_s16(cb, cr)));
+                chroma_any = vorrq_s16(chroma_any, vorrq_s16(cb, cr));
+                cr_rows[row] = cr;
+                cb_rows[row] = cb;
+                y_rows[row] = yv;
+            }
+            let (cr_res, cb_res) = if vmaxvq_u16(vreinterpretq_u16_s16(chroma_any)) == 0 {
+                ((0, 0), (0, 0))
+            } else {
+                (
+                    haar_quant_plane_neon(cr_rows, true, trim_c, &mut qcr),
+                    haar_quant_plane_neon(cb_rows, true, trim_c, &mut qcb),
+                )
+            };
+            (
+                cr_res,
+                cb_res,
+                haar_quant_plane_neon(y_rows, false, trim_y, &mut qy),
+            )
+        };
+        coder.push_i16(&qcr, &qcb, &qy, lcr, lcb, ly, (dcr, dcb, dy))?;
+    }
+    coder.finish_with(sx as u16, sy as u16, firefly_max_body)
 }
 /// A strip's `y` (the EP08 record bands group strips by row). Reads the `y` field the strip
 /// builders write at byte offset 4 ([`colour_strip`] / [`solid_strip`]).

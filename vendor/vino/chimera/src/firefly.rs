@@ -314,10 +314,13 @@ const DATA_RANGES: [(u32, u32); 2] = [
 
 /// Index holes by both address (for coalescing) and size (for best fit).
 /// Split the two data regions at bank boundaries before the first allocation.
+/// An `active` remainder hole is carved in place during a frame's allocation burst to avoid
+/// repeated BTree remove/insert churn, and flushed back to the maps once the burst ends.
 #[derive(Default)]
 struct Holes {
     by_addr: std::collections::BTreeMap<u32, u32>,
     by_size: std::collections::BTreeSet<(u32, u32)>,
+    active: Option<(u32, u32)>,
 }
 
 impl Holes {
@@ -331,16 +334,53 @@ impl Holes {
         self.by_size.remove(&(n, at));
     }
 
+    fn flush(&mut self) {
+        if let Some((at, n)) = self.active.take() {
+            if n > 0 {
+                self.insert(at, n);
+            }
+        }
+    }
+
     fn take(&mut self, n: u32) -> Option<u32> {
+        if let Some((act_at, act_size)) = self.active {
+            if act_size >= n {
+                // Only consult the tree if it could hold a strictly better fit than `active`.
+                let better = self
+                    .by_size
+                    .first()
+                    .is_some_and(|&(min_s, min_a)| (min_s, min_a) < (act_size, act_at))
+                    .then(|| self.by_size.range((n, 0)..(act_size, act_at)).next().copied())
+                    .flatten();
+                if let Some((size, at)) = better {
+                    self.remove(at, size);
+                    if size > n {
+                        // Keep the smaller remainder active, put the older active back.
+                        self.insert(act_at, act_size);
+                        self.active = Some((at + n, size - n));
+                    }
+                    return Some(at);
+                }
+                if act_size > n {
+                    self.active = Some((act_at + n, act_size - n));
+                } else {
+                    self.active = None;
+                }
+                return Some(act_at);
+            }
+        }
         let &(size, at) = self.by_size.range((n, 0)..).next()?;
         self.remove(at, size);
         if size > n {
-            self.insert(at + n, size - n);
+            if let Some((act_at, act_size)) = self.active.replace((at + n, size - n)) {
+                self.insert(act_at, act_size);
+            }
         }
         Some(at)
     }
 
     fn release(&mut self, mut at: u32, mut n: u32) {
+        self.flush();
         if let Some((&prev, &len)) = self.by_addr.range(..at).next_back() {
             if prev + len == at && prev / BANK == at / BANK {
                 self.remove(prev, len);
@@ -355,6 +395,33 @@ impl Holes {
             }
         }
         self.insert(at, n);
+    }
+
+    /// Release a batch of retired extents, sorting and coalescing adjacent same-bank runs first
+    /// so a full-screen replacement collapses ~2040 BTree operations into a handful.
+    fn release_batch(&mut self, retired: &mut Vec<Extent>) {
+        if retired.is_empty() {
+            return;
+        }
+        self.flush();
+        if retired.len() == 1 {
+            let (at, n) = retired.pop().unwrap();
+            self.release(at, n);
+            return;
+        }
+        retired.sort_unstable_by_key(|&(at, _)| at);
+        let mut iter = retired.drain(..);
+        let (mut cur_at, mut cur_n) = iter.next().unwrap();
+        for (at, n) in iter {
+            if cur_at + cur_n == at && cur_at / BANK == at / BANK {
+                cur_n += n;
+            } else {
+                self.release(cur_at, cur_n);
+                cur_at = at;
+                cur_n = n;
+            }
+        }
+        self.release(cur_at, cur_n);
     }
 }
 
@@ -371,6 +438,15 @@ pub struct Memory {
     kicks: u32,
     pending: std::collections::BTreeSet<Position>,
     queue: std::collections::VecDeque<Position>,
+    /// Dense slot-indexed shadow used by [`Memory::frame_grid_transfers_into`] to avoid BTree lookups
+    /// on the steady-state fixed-grid Firefly path.
+    live_grid: Vec<Option<Extent>>,
+    pending_grid: Vec<bool>,
+    queue_grid: std::collections::VecDeque<usize>,
+    /// Reusable single-record staging buffer (at most 16 + MAX_BODY bytes).
+    record_scratch: Vec<u8>,
+    /// Reusable gather-list staging buffer.
+    list_scratch: Vec<u32>,
 }
 
 impl Default for Memory {
@@ -396,6 +472,11 @@ impl Memory {
             kicks: 0,
             pending: Default::default(),
             queue: Default::default(),
+            live_grid: Vec::new(),
+            pending_grid: Vec::new(),
+            queue_grid: std::collections::VecDeque::new(),
+            record_scratch: Vec::with_capacity(16 + MAX_BODY),
+            list_scratch: Vec::with_capacity(2048),
         }
     }
 
@@ -404,7 +485,7 @@ impl Memory {
     }
 
     pub fn has_pending(&self) -> bool {
-        !self.queue.is_empty()
+        !self.queue.is_empty() || !self.queue_grid.is_empty()
     }
 
     /// Coalesce newer pixels in place without losing a waiting strip's turn.
@@ -417,9 +498,7 @@ impl Memory {
     ) -> Frame {
         let first = self.live.is_empty();
         let retiring = &mut self.retired[self.kicks as usize % PROTECT_DEPTH];
-        for (at, n) in retiring.drain(..) {
-            self.holes.release(at, n);
-        }
+        self.holes.release_batch(retiring);
         if first {
             self.queue.extend(all.keys().copied());
             self.pending.extend(all.keys().copied());
@@ -457,6 +536,7 @@ impl Memory {
             body.extend_from_slice(&at.to_le_bytes());
             body.extend_from_slice(item);
         }
+        self.holes.flush();
         if !body.is_empty() {
             records.push(raw_record(body));
         }
@@ -475,6 +555,182 @@ impl Memory {
         records.extend(list_records(list_addr, &list));
         self.kicks = self.kicks.wrapping_add(1);
         Frame { header, header_aux, records, strips: list.len(), dropped: self.pending.len() }
+    }
+
+    /// Dense-grid equivalent of [`Memory::frame`] that packs records directly into
+    /// `transfer_size`-byte USB transfer chunks using O(1) slot arrays instead of BTree maps.
+    /// Reuses chunk allocations and returns the count of populated chunks. Only
+    /// `&transfers[..count]` should be submitted, as unused buffers remain allocated.
+    /// Produces byte-identical records and chunk boundaries.
+    pub fn frame_grid_transfers_into<E>(
+        &mut self,
+        changed: &[usize],
+        all: &[Vec<u8>],
+        transfer_size: usize,
+        transfers: &mut Vec<Vec<u8>>,
+        seal_first_header: impl FnOnce(u16, &[u8]) -> Result<Vec<u8>, E>,
+    ) -> Result<usize, E> {
+        let first = self.live_grid.is_empty();
+        if first {
+            self.live_grid = vec![None; all.len()];
+            self.pending_grid = vec![false; all.len()];
+        } else if self.live_grid.len() != all.len() {
+            self.live_grid.resize(all.len(), None);
+            self.pending_grid.resize(all.len(), false);
+        }
+
+        let retiring = &mut self.retired[self.kicks as usize % PROTECT_DEPTH];
+        self.holes.release_batch(retiring);
+        if first {
+            for slot in 0..all.len() {
+                if !all[slot].is_empty() && !self.pending_grid[slot] {
+                    self.pending_grid[slot] = true;
+                    self.queue_grid.push_back(slot);
+                }
+            }
+        } else {
+            for &slot in changed {
+                if slot < self.pending_grid.len() && !self.pending_grid[slot] {
+                    self.pending_grid[slot] = true;
+                    self.queue_grid.push_back(slot);
+                }
+            }
+        }
+
+        for buf in transfers.iter_mut() {
+            buf.clear();
+        }
+        let mut active_chunk = 0usize;
+        if transfers.is_empty() {
+            transfers.push(Vec::with_capacity(transfer_size));
+        }
+
+        let mut push_record = |rec: &[u8]| {
+            if !transfers[active_chunk].is_empty()
+                && transfers[active_chunk].len() + rec.len() > transfer_size
+            {
+                active_chunk += 1;
+                if active_chunk == transfers.len() {
+                    transfers.push(Vec::with_capacity(transfer_size));
+                }
+            }
+            transfers[active_chunk].extend_from_slice(rec);
+        };
+
+        if first {
+            let base = HALVES[0];
+            let mut header = element(0x0080, base, &hex(CONTROL_HEX));
+            header.extend(element(0x0080, base + QUANT_OFFSET, &hex(QUANT_HEX)));
+            let (header, aux) = pad16(header);
+            let sealed = seal_first_header(aux, &header)?;
+            if !sealed.is_empty() {
+                push_record(&sealed);
+            }
+        }
+
+        let finish_record_scratch = |buf: &mut Vec<u8>| {
+            let body_len = buf.len() - 16;
+            let pad = (16 - body_len % 16) % 16;
+            buf.resize(buf.len() + pad, 0);
+            let total_body = body_len + pad;
+            buf[0..2].copy_from_slice(&0u16.to_le_bytes());
+            buf[2..4].copy_from_slice(&((16 + total_body - 4) as u16).to_le_bytes());
+            buf[4..8].copy_from_slice(&4u32.to_le_bytes());
+            buf[8..10].copy_from_slice(&0u16.to_le_bytes());
+            buf[10..12].copy_from_slice(&(pad as u16).to_le_bytes());
+            buf[12..16].copy_from_slice(&0u32.to_le_bytes());
+        };
+
+        let rec = &mut self.record_scratch;
+        rec.clear();
+        rec.resize(16, 0);
+
+        for _ in 0..self.queue_grid.len() {
+            let slot = self.queue_grid.pop_front().unwrap();
+            let item = match all.get(slot) {
+                Some(it) if !it.is_empty() => it,
+                _ => {
+                    if let Some(p) = self.pending_grid.get_mut(slot) {
+                        *p = false;
+                    }
+                    continue;
+                }
+            };
+            let n = (item.len() as u32 + 3) & !3;
+            let Some(at) = self.holes.take(n) else {
+                self.queue_grid.push_back(slot);
+                continue;
+            };
+            if let Some(old) = self.live_grid[slot].replace((at, n)) {
+                retiring.push(old);
+            }
+            self.pending_grid[slot] = false;
+            if (rec.len() - 16) + 8 + item.len() > MAX_BODY {
+                finish_record_scratch(rec);
+                push_record(rec);
+                rec.clear();
+                rec.resize(16, 0);
+            }
+            rec.extend_from_slice(&((6 + item.len()) as u16).to_le_bytes());
+            rec.extend_from_slice(&0x80u16.to_le_bytes());
+            rec.extend_from_slice(&at.to_le_bytes());
+            rec.extend_from_slice(item);
+        }
+        self.holes.flush();
+        if rec.len() > 16 {
+            finish_record_scratch(rec);
+            push_record(rec);
+        }
+
+        // Gather list written directly in LIST_CHUNK_ENTRIES chunks without intermediate Vecs.
+        let list = &mut self.list_scratch;
+        list.clear();
+        if first {
+            let base = HALVES[0];
+            list.push(base);
+            list.push(base + QUANT_OFFSET);
+        }
+        for ext in &self.live_grid {
+            if let Some((addr, _)) = *ext {
+                list.push(addr);
+            }
+        }
+        let list_addr = LIST_SLOTS[self.kicks as usize % LIST_SLOTS.len()];
+        let total_list_bytes = (list.len() * 4) as u16;
+        let chunks = list.chunks(LIST_CHUNK_ENTRIES);
+        let num_chunks = chunks.len();
+        for (index, entries) in chunks.enumerate() {
+            let byte_len = entries.len() * 4;
+            rec.clear();
+            rec.resize(16, 0);
+            rec.extend_from_slice(&((6 + byte_len) as u16).to_le_bytes());
+            rec.extend_from_slice(&0x0180u16.to_le_bytes());
+            rec.extend_from_slice(&(list_addr + (index * LIST_CHUNK_ENTRIES * 4) as u32).to_le_bytes());
+            for &addr in entries {
+                rec.extend_from_slice(&addr.to_le_bytes());
+            }
+            if index + 1 == num_chunks {
+                rec.extend_from_slice(&6u16.to_le_bytes());
+                rec.extend_from_slice(&0x0282u16.to_le_bytes());
+                rec.extend_from_slice(&0u32.to_le_bytes());
+                rec.extend_from_slice(&8u16.to_le_bytes());
+                rec.extend_from_slice(&0x0081u16.to_le_bytes());
+                rec.extend_from_slice(&list_addr.to_le_bytes());
+                rec.extend_from_slice(&total_list_bytes.to_le_bytes());
+                rec.extend_from_slice(&6u16.to_le_bytes());
+                rec.extend_from_slice(&0x0182u16.to_le_bytes());
+                rec.extend_from_slice(&0u32.to_le_bytes());
+            }
+            finish_record_scratch(rec);
+            push_record(rec);
+        }
+        self.kicks = self.kicks.wrapping_add(1);
+        let count = if transfers[active_chunk].is_empty() {
+            active_chunk
+        } else {
+            active_chunk + 1
+        };
+        Ok(count)
     }
 }
 
@@ -680,5 +936,119 @@ mod tests {
         assert_eq!(frame.records.len(), 2);
         assert_eq!(frame.records[0].len(), 16 + 192);
         assert_eq!(&frame.records[0][16..24], &hex("3e008000b0241800")[..]);
+    }
+
+    #[test]
+    fn grid_transfers_match_btree_memory_across_churn_and_reuse() {
+        let mut seed = 0x8765_4321u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let make_item = |x: u16, y: u16, r: u32| {
+            let len = ((40 + (r % 900) as usize) + 3) & !3;
+            let mut v = vec![(r & 0xff) as u8; len];
+            v[..2].copy_from_slice(&((len - 2) as u16).to_le_bytes());
+            v[2..4].copy_from_slice(&[0x01, 0x28]);
+            v[4..6].copy_from_slice(&x.to_le_bytes());
+            v[6..8].copy_from_slice(&y.to_le_bytes());
+            v
+        };
+        let (rows, cols) = (68usize, 30usize);
+        let mut map = std::collections::BTreeMap::new();
+        let mut grid = vec![Vec::new(); rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let it = make_item((c * 64) as u16, (r * 16) as u16, rnd());
+                map.insert(((r * 16) as u16, (c * 64) as u16), it.clone());
+                grid[r * cols + c] = it;
+            }
+        }
+        let mut mem_map = Memory::new();
+        let mut mem_grid = Memory::new();
+        let mut reused_transfers: Vec<Vec<u8>> = Vec::new();
+        const TRANSFER_SIZE: usize = 65_536;
+
+        for frame_idx in 0..120 {
+            let mut changed_pos = Vec::new();
+            let mut changed_slots = Vec::new();
+            let count = if frame_idx >= 100 {
+                0
+            } else if frame_idx % 15 == 5 {
+                rows * cols
+            } else {
+                (rnd() % 180) as usize
+            };
+            if count == rows * cols {
+                for slot in 0..rows * cols {
+                    let (r, c) = (slot / cols, slot % cols);
+                    let pos = ((r * 16) as u16, (c * 64) as u16);
+                    let it = make_item(pos.1, pos.0, rnd());
+                    map.insert(pos, it.clone());
+                    grid[slot] = it;
+                    changed_pos.push(pos);
+                    changed_slots.push(slot);
+                }
+            } else {
+                for _ in 0..count {
+                    let slot = (rnd() as usize) % (rows * cols);
+                    let (r, c) = (slot / cols, slot % cols);
+                    let pos = ((r * 16) as u16, (c * 64) as u16);
+                    let it = make_item(pos.1, pos.0, rnd());
+                    map.insert(pos, it.clone());
+                    grid[slot] = it;
+                    changed_pos.push(pos);
+                    changed_slots.push(slot);
+                }
+            }
+
+            let expected = mem_map.frame(&changed_pos, &map);
+            let mut expected_transfers: Vec<Vec<u8>> = Vec::new();
+            let mut chunk: Vec<u8> = Vec::with_capacity(TRANSFER_SIZE);
+            let fake_sealed = if expected.header.is_empty() {
+                Vec::new()
+            } else {
+                let mut h = vec![0xaa; 16];
+                h.extend_from_slice(&expected.header);
+                h
+            };
+            for rec in std::iter::once(&fake_sealed)
+                .filter(|h| !h.is_empty())
+                .chain(expected.records.iter())
+            {
+                if !chunk.is_empty() && chunk.len() + rec.len() > TRANSFER_SIZE {
+                    expected_transfers.push(std::mem::take(&mut chunk));
+                }
+                chunk.extend_from_slice(rec);
+            }
+            if !chunk.is_empty() {
+                expected_transfers.push(chunk);
+            }
+
+            let got_count = mem_grid
+                .frame_grid_transfers_into::<()>(
+                    &changed_slots,
+                    &grid,
+                    TRANSFER_SIZE,
+                    &mut reused_transfers,
+                    |_aux, body| {
+                        let mut h = vec![0xaa; 16];
+                        h.extend_from_slice(body);
+                        Ok(h)
+                    },
+                )
+                .unwrap();
+
+            assert_eq!(
+                &reused_transfers[..got_count],
+                expected_transfers.as_slice(),
+                "frame {frame_idx} transfer bytes or chunk boundaries diverged"
+            );
+            assert_eq!(mem_grid.has_pending(), mem_map.has_pending());
+            assert_eq!(mem_grid.holes.by_addr.len(), mem_grid.holes.by_size.len());
+            assert_eq!(mem_map.holes.by_addr.len(), mem_map.holes.by_size.len());
+        }
     }
 }
